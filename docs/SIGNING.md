@@ -12,7 +12,7 @@ macAlarm を `.app` / `.dmg` として配布するために必要な、Apple Dev
 | `notarytool` / `stapler` | 利用可能 |
 | コード署名用の証明書 | 作成済み。`Developer ID Application: Masashi Ichise (DGGN7U8332)`、有効期限 2028-01-17。署名テストに成功 |
 | 中間証明書（Developer ID G2 CA） | 取り込み済み |
-| 秘密鍵の `.p12` バックアップ | 未実施 |
+| 秘密鍵の `.p12` バックアップ | 取得済み（リポジトリの外に保管）。作業用の平文の秘密鍵は削除済み |
 | notarization 用の認証情報 | 未設定 |
 | Rust | Homebrew 版 1.99.1。`rustup` はなし（Universal ビルドをする場合は必要） |
 
