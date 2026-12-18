@@ -10,8 +10,10 @@ macAlarm を `.app` / `.dmg` として配布するために必要な、Apple Dev
 |------|------|
 | Xcode | 27.3 がインストール済み |
 | `notarytool` / `stapler` | 利用可能 |
-| コード署名用の証明書 | なし（`security find-identity -v -p codesigning` が 0 件） |
-| notarization 用の認証情報 | 未確認 |
+| コード署名用の証明書 | 作成済み。`Developer ID Application: Masashi Ichise (DGGN7U8332)`、有効期限 2028-01-17。署名テストに成功 |
+| 中間証明書（Developer ID G2 CA） | 取り込み済み |
+| 秘密鍵の `.p12` バックアップ | 未実施 |
+| notarization 用の認証情報 | 未設定 |
 | Rust | Homebrew 版 1.99.1。`rustup` はなし（Universal ビルドをする場合は必要） |
 
 次の 1〜4 を順に行う。
@@ -54,7 +56,53 @@ security find-identity -v -p codesigning
 | 「Unable to process request - PLA Update available」 | Program License Agreement（PLA）が更新され、未同意 | Account Holder が [Apple Developer のアカウントページ](https://developer.apple.com/account) で新しい契約に同意してから、再度作る |
 | Developer ID Application が選べない（灰色） | Account Holder ではない | Account Holder に作ってもらう |
 
+| Xcode で「This operation can only be performed by the Account Holder」が出る | Account Holder でも、Xcode が古いチーム情報を持っていると出ることがある | Xcode を使わず、下の「Web から作る方法」で作る |
+| `codesign` が `errSecInternalComponent` で失敗し、`unable to build chain to self-signed root` と出る | 中間証明書（Developer ID G2 CA）がこの Mac にない | 下の「中間証明書」の手順で取り込む |
+
 notarization（手順 3）にも、証明書を作ったのと同じ Apple ID と Team ID を使う。
+
+### Web から作る方法（Xcode を使わない）
+
+1. 秘密鍵と CSR（証明書署名要求）を作る。作業用フォルダはリポジトリの外に置く。
+
+   ```bash
+   mkdir -p ~/Documents/macAlarm-signing && cd ~/Documents/macAlarm-signing
+   umask 077
+   openssl genrsa -out macAlarm-devid.key 2048
+   openssl req -new -key macAlarm-devid.key -out macAlarm-devid.certSigningRequest \
+     -subj "/CN=<氏名>/O=<氏名>/C=JP"
+   ```
+
+2. [証明書の一覧ページ](https://developer.apple.com/account/resources/certificates/list)で、Account Holder の Apple ID でサインインし、「+」を押す。
+3. 「Developer ID Application」を選び（Developer ID G2 Sub-CA）、CSR をアップロードして、`.cer` をダウンロードする。
+4. 秘密鍵と証明書をキーチェーンに取り込む。
+
+   ```bash
+   KC=~/Library/Keychains/login.keychain-db
+   security import macAlarm-devid.key -k "$KC" -t priv -T /usr/bin/codesign
+   security import developerID_application.cer -k "$KC" -T /usr/bin/codesign
+   ```
+
+5. 秘密鍵を `.p12` に書き出してバックアップしたあと、作業用フォルダの `macAlarm-devid.key` は削除する。
+
+### 中間証明書（Developer ID G2 CA）
+
+Xcode を使わずに作った場合は、中間証明書が入っていないことがある。Apple の公式配布元から取得して取り込む。
+
+```bash
+curl -fsSL -o DeveloperIDG2CA.cer https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+security import DeveloperIDG2CA.cer -k ~/Library/Keychains/login.keychain-db
+```
+
+取り込んだあと、`security find-identity -v -p codesigning` に `Developer ID Application` が出れば完了。
+
+### 署名テスト
+
+```bash
+cp /bin/echo ./testbin
+codesign --force --options runtime --timestamp --sign "<証明書の SHA-1 または名前>" ./testbin
+codesign -dvv ./testbin   # Authority に Developer ID Application、TeamIdentifier が出る
+```
 
 ### 証明書のバックアップ
 
