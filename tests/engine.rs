@@ -8,6 +8,7 @@ use macalarm::engine::{Deps, Engine, Problem, StartError, State};
 use macalarm::log::{Entry, Level, LogStore, MemoryLog};
 use macalarm::notify::{FakeNotifier, Kind};
 use macalarm::settings::{AudioFile, MemorySettingsStore, Settings, SettingsStore};
+use macalarm::single_instance::report_already_running;
 use std::time::Duration;
 
 struct Rig {
@@ -30,8 +31,12 @@ fn rig() -> Rig {
 }
 
 fn rig_with(settings: Settings, devices: &[&str], log: MemoryLog) -> Rig {
+    rig_at(start_of_day(), settings, devices, log)
+}
+
+fn rig_at(start: DateTime, settings: Settings, devices: &[&str], log: MemoryLog) -> Rig {
     let clock = FakeElapsedClock::new();
-    let wall = FakeWallClock::new(start_of_day());
+    let wall = FakeWallClock::new(start);
     let player = FakePlayer::new(clock.clone());
     player.add_file("/a.wav", Duration::from_secs(1));
     player.add_file("/half.wav", Duration::from_millis(500));
@@ -643,4 +648,152 @@ fn ut_9_02_events_are_recorded_with_details() {
         "{}",
         errors[0]
     );
+}
+
+// ---- 追加: UT-7-02、UT-7-05、UT-7-09、UT-7-11、UT-9-01 ----
+
+#[test]
+fn ut_7_02_time_notation_in_notifications() {
+    // 発火時刻 09:05:03、23:59:59、00:00:00 が、24 時間表記・ゼロ埋めで本文に入る。
+    for (h, m, sec, expected) in [
+        (9, 5, 3, "09:05:03"),
+        (23, 59, 59, "23:59:59"),
+        (0, 0, 0, "00:00:00"),
+    ] {
+        let start = DateTime::new(Date::new(2026, 12, 18), h, m, sec);
+        let mut r = rig_at(start, Settings::default(), &["USB DAC"], MemoryLog::new());
+        r.configure(5, "/a.wav");
+        r.engine.start().unwrap();
+        r.advance(5);
+        let n1 = &r.notifier.sent()[0];
+        let expected_fire = start.add_secs(5).time_string();
+        assert!(
+            n1.body.contains(&format!("（{expected_fire}）")),
+            "{}",
+            n1.body
+        );
+        assert_eq!(start.time_string(), expected);
+    }
+}
+
+#[test]
+fn ut_7_05_w1_and_errors_are_kept_with_distinct_identifiers() {
+    // W1、E1 を同じ起動の中で起こし、E6 も続けて起こす（デバイスは 2 台。1 台を抜く）。
+    let mut r = rig_with(
+        Settings::default(),
+        &["USB DAC", "内蔵スピーカー"],
+        MemoryLog::new(),
+    );
+    r.configure(5, "/a.wav");
+    r.engine.set_device(DeviceChoice::Named("USB DAC".into()));
+    r.engine.start().unwrap();
+    r.devices.unplug("USB DAC");
+    r.engine.on_devices_changed(); // W1
+    r.player.remove_file("/a.wav");
+    r.advance(5); // E1
+    report_already_running(
+        &mut r.notifier.clone(),
+        &mut r.log.clone(),
+        &r.wall.clone(),
+        "e6-token",
+    );
+    let sent = r.notifier.sent();
+    assert_eq!(
+        sent.iter().map(|n| n.kind).collect::<Vec<_>>(),
+        vec![Kind::W1, Kind::E1, Kind::E6]
+    );
+    let ids: std::collections::HashSet<_> = sent.iter().map(|n| n.identifier.clone()).collect();
+    assert_eq!(ids.len(), 3, "識別子はすべて異なる");
+}
+
+#[test]
+fn ut_7_05_identifiers_do_not_collide_across_launches() {
+    let make = |hour| {
+        let start = DateTime::new(Date::new(2026, 12, 18), hour, 0, 0);
+        let mut r = rig_at(start, Settings::default(), &["USB DAC"], MemoryLog::new());
+        r.configure(5, "/a.wav");
+        r.player.remove_file("/a.wav");
+        r.engine.start().unwrap_err(); // E1
+        r.notifier.sent()[0].identifier.clone()
+    };
+    assert_ne!(make(9), make(10), "起動し直しても、前の通知を置き換えない");
+}
+
+#[test]
+fn ut_7_09_each_error_notifies_exactly_once_and_stops_the_timer() {
+    // E1〜E5 をそれぞれ起こす。E3 は、再生が終わらないまま次の発火を迎える。
+    type Cause = fn(&mut Rig);
+    let cases: Vec<(Cause, Kind)> = vec![
+        (|r| r.player.remove_file("/a.wav"), Kind::E1),
+        (
+            |r| r.player.add_broken_file("/a.wav", "壊れている"),
+            Kind::E2,
+        ),
+        (|r| r.player.set_hold(true), Kind::E3),
+        (|r| r.devices.set(&[]), Kind::E4),
+        (
+            |r| {
+                r.player
+                    .fail_next_play(PlayError::Other("内部エラー".into()))
+            },
+            Kind::E5,
+        ),
+    ];
+    for (cause, kind) in cases {
+        let mut r = Rig::started(5, "/a.wav");
+        if kind == Kind::E3 {
+            r.advance(5); // 最初の再生（N1）
+            cause(&mut r);
+            r.advance(5);
+        } else {
+            cause(&mut r);
+            r.advance(5);
+        }
+        assert_eq!(r.engine.state(), State::Error(kind), "{kind:?}");
+        let errors: Vec<Kind> = r
+            .notifier
+            .sent_kinds()
+            .into_iter()
+            .filter(|k| k.is_error())
+            .collect();
+        assert_eq!(errors, vec![kind], "{kind:?}");
+        r.advance(60);
+        let errors: Vec<Kind> = r
+            .notifier
+            .sent_kinds()
+            .into_iter()
+            .filter(|k| k.is_error())
+            .collect();
+        assert_eq!(errors, vec![kind], "停止後に通知が増えない ({kind:?})");
+    }
+}
+
+#[test]
+fn ut_7_11_e6_does_not_touch_the_running_instance() {
+    let mut r = Rig::started(10, "/a.wav");
+    r.advance(4);
+    let status = r.engine.status_text();
+    let settings = r.engine.settings().clone();
+    report_already_running(
+        &mut r.notifier.clone(),
+        &mut r.log.clone(),
+        &r.wall.clone(),
+        "second",
+    );
+    assert_eq!(r.engine.state(), State::Running);
+    assert_eq!(r.engine.status_text(), status);
+    assert_eq!(*r.engine.settings(), settings);
+    r.advance(6);
+    assert_eq!(r.play_times(), vec![10], "稼働中の側は、そのまま発火する");
+}
+
+#[test]
+fn ut_9_01_an_entry_has_time_level_and_message() {
+    let r = rig();
+    let entries = r.log.entries(None);
+    assert!(!entries.is_empty());
+    let first = &entries[0];
+    assert_eq!(first.at, start_of_day());
+    assert_eq!(first.level, Level::Info);
+    assert!(!first.message.is_empty());
 }

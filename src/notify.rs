@@ -151,11 +151,15 @@ pub struct Notification {
     pub body: String,
 }
 
-/// N1 は常に同じ識別子で送り、最新の 1 件だけを残す。それ以外は毎回別の識別子にする。
-pub fn identifier_for(kind: Kind, sequence: u64) -> String {
+/// 通知の識別子。
+///
+/// N1 は常に同じ識別子で送り、最新の 1 件だけを残す。それ以外は、`token` を含めて
+/// 毎回別の識別子にする。`token` は、起動ごとに変わる値と連番を組み合わせて、
+/// 起動し直しても重ならないようにする。
+pub fn identifier_for(kind: Kind, token: &str) -> String {
     match kind {
         Kind::N1 => "macalarm.n1".to_string(),
-        other => format!("macalarm.{}.{}", other.code().to_lowercase(), sequence),
+        other => format!("macalarm.{}.{}", other.code().to_lowercase(), token),
     }
 }
 
@@ -363,8 +367,21 @@ mod tests {
 
     #[test]
     fn ut_7_04_n1_is_replaced_and_others_are_kept() {
-        assert_eq!(identifier_for(Kind::N1, 1), identifier_for(Kind::N1, 2));
-        assert_ne!(identifier_for(Kind::W1, 1), identifier_for(Kind::E1, 2));
-        assert_ne!(identifier_for(Kind::E6, 3), identifier_for(Kind::E6, 4));
+        assert_eq!(
+            identifier_for(Kind::N1, "a-1"),
+            identifier_for(Kind::N1, "a-2")
+        );
+        assert_ne!(
+            identifier_for(Kind::W1, "a-1"),
+            identifier_for(Kind::E1, "a-2")
+        );
+        assert_ne!(
+            identifier_for(Kind::E6, "a-3"),
+            identifier_for(Kind::E6, "a-4")
+        );
+        assert_ne!(
+            identifier_for(Kind::E1, "a-1"),
+            identifier_for(Kind::E1, "b-1")
+        );
     }
 }

@@ -88,6 +88,17 @@ impl DateTime {
         }
     }
 
+    /// 識別子に使う、記号や空白を含まない表記。例: `20261218T090503`。
+    pub fn compact_string(&self) -> String {
+        format!(
+            "{:04}{:02}{:02}T{}",
+            self.date.year,
+            self.date.month,
+            self.date.day,
+            self.time_string().replace(':', "")
+        )
+    }
+
     /// 24 時間表記の `HH:mm:ss`。
     pub fn time_string(&self) -> String {
         let s = self.secs_of_day;
@@ -145,6 +156,15 @@ mod tests {
         assert_eq!(DateTime::new(d, 9, 5, 3).time_string(), "09:05:03");
         assert_eq!(DateTime::new(d, 23, 59, 59).time_string(), "23:59:59");
         assert_eq!(DateTime::new(d, 0, 0, 0).time_string(), "00:00:00");
+    }
+
+    #[test]
+    fn compact_string_has_no_separators() {
+        let d = Date::new(2026, 12, 18);
+        assert_eq!(
+            DateTime::new(d, 9, 5, 3).compact_string(),
+            "20261218T090503"
+        );
     }
 
     #[test]

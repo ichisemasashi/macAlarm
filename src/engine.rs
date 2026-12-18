@@ -88,6 +88,8 @@ pub struct Engine {
     warning: Option<String>,
     notifications_off: bool,
     sequence: u64,
+    /// 起動ごとに変わる値。通知の識別子に入れ、起動し直しても重ならないようにする。
+    session: String,
     last_date: Date,
     last_error_detail: Option<String>,
 }
@@ -117,9 +119,11 @@ impl Engine {
             warning: None,
             notifications_off: false,
             sequence: 0,
+            session: String::new(),
             last_date: today,
             last_error_detail: None,
         };
+        engine.session = engine.deps.wall.now().compact_string();
         engine.log(Level::Info, "アプリを起動しました");
         engine.refresh_audio();
         // 保存していた出力デバイスが、起動時に見つからない場合（SPEC 4）。
@@ -553,7 +557,10 @@ impl Engine {
         let kind = message.kind();
         let notification = Notification {
             kind,
-            identifier: notify::identifier_for(kind, self.sequence),
+            identifier: notify::identifier_for(
+                kind,
+                &format!("{}-{}", self.session, self.sequence),
+            ),
             title: message.title(),
             body: message.body(),
         };

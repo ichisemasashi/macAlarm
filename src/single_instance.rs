@@ -45,16 +45,20 @@ impl InstanceLock {
 /// 2 つ目の起動が失敗したときの処理。E6 を通知し、ログに記録する。
 ///
 /// すでに動いている側には、何もしない（タイマーも画面も変えない）。
+///
+/// `token` は通知の識別子に入れる、起動ごとに異なる値（プロセス番号と時刻など）。
+/// E6 は置き換えずに残すため、毎回異なる値を渡す。
 pub fn report_already_running(
     notifier: &mut dyn Notifier,
     log: &mut dyn LogStore,
     wall: &dyn WallClock,
+    token: &str,
 ) {
     let message = Message::AlreadyRunning;
     let kind = message.kind();
     let _ = notifier.send(&Notification {
         kind,
-        identifier: identifier_for(kind, 0),
+        identifier: identifier_for(kind, token),
         title: message.title(),
         body: message.body(),
     });
@@ -108,9 +112,12 @@ mod tests {
         let notifier = FakeNotifier::new();
         let log = MemoryLog::new();
         let wall = FakeWallClock::new(DateTime::new(Date::new(2026, 12, 18), 9, 0, 0));
-        report_already_running(&mut notifier.clone(), &mut log.clone(), &wall);
-        assert_eq!(notifier.sent_kinds(), vec![Kind::E6]);
-        assert_eq!(log.messages(Level::Error).len(), 1);
+        report_already_running(&mut notifier.clone(), &mut log.clone(), &wall, "1-a");
+        report_already_running(&mut notifier.clone(), &mut log.clone(), &wall, "2-b");
+        assert_eq!(notifier.sent_kinds(), vec![Kind::E6, Kind::E6]);
+        let sent = notifier.sent();
+        assert_ne!(sent[0].identifier, sent[1].identifier, "E6 は置き換えない");
+        assert_eq!(log.messages(Level::Error).len(), 2);
         assert!(log.messages(Level::Error)[0].starts_with("E6"));
     }
 }
