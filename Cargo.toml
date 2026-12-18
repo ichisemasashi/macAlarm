@@ -1,0 +1,7 @@
+[package]
+name = "macalarm"
+version = "0.1.0"
+edition = "2024"
+description = "メニューバーに常駐し、一定の間隔で音声を再生する macOS アプリ"
+# 試作（spikes/）は、このパッケージとは別に管理する。
+[dependencies]
