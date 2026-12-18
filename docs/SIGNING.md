@@ -46,6 +46,16 @@ security find-identity -v -p codesigning
 1) XXXXXXXX... "Developer ID Application: 氏名 (TEAMID)"
 ```
 
+### うまくいかないとき
+
+| 症状 | 原因 | 対処 |
+|------|------|------|
+| 「+」の一覧に「Apple Development」しか出ない | 選んでいるチームが無料の Personal Team。または有料メンバーシップが別の Apple ID に紐づいている | 有料メンバーシップの Apple ID を Xcode に追加し、そのチームを選んでから「証明書を管理…」を開く |
+| 「Unable to process request - PLA Update available」 | Program License Agreement（PLA）が更新され、未同意 | Account Holder が [Apple Developer のアカウントページ](https://developer.apple.com/account) で新しい契約に同意してから、再度作る |
+| Developer ID Application が選べない（灰色） | Account Holder ではない | Account Holder に作ってもらう |
+
+notarization（手順 3）にも、証明書を作ったのと同じ Apple ID と Team ID を使う。
+
 ### 証明書のバックアップ
 
 秘密鍵はこの Mac のキーチェーンにしかない。紛失すると作り直しになるため、キーチェーンアクセスで証明書を秘密鍵ごと `.p12` に書き出し、パスワードを付けてリポジトリ外の安全な場所に保管する。
