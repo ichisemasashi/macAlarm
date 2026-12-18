@@ -1,0 +1,10 @@
+[package]
+name = "menubar-egui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tray-icon = "0.28"
+winit = { version = "0.30", default-features = false }
