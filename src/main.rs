@@ -41,11 +41,18 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            notifier.request_authorization();
-            // 許可の確認ダイアログに答える時間も含めて、実行ループを回す。
-            pump(Duration::from_secs(3));
-            notifier.refresh_status();
+            // 先に今の状態を確かめる。未確定なら許可を求め、答えが出るまで（最大 60 秒）待つ。
             pump(Duration::from_secs(1));
+            if !notifier.is_determined() {
+                println!(
+                    "通知の許可を求めます。画面右上の確認に答えてください（最大 60 秒待ちます）"
+                );
+                notifier.request_authorization();
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !notifier.is_determined() && Instant::now() < deadline {
+                    pump(Duration::from_millis(200));
+                }
+            }
             println!("許可: {}", notify::Notifier::is_authorized(&notifier));
             // クリックの通知を確かめられるよう、識別子はエラー用（E6）の形にする。
             let message = notify::Message::AlreadyRunning;

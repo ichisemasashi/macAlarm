@@ -145,6 +145,11 @@ impl SystemNotifier {
             );
     }
 
+    /// 許可か拒否かが決まっているか（許可の確認に、まだ答えていなければ `false`）。
+    pub fn is_determined(&self) -> bool {
+        self.state.load(Ordering::SeqCst) != UNKNOWN
+    }
+
     /// システム設定での変更を反映するため、権限の状態を問い合わせ直す。
     pub fn refresh_status(&self) {
         let state = Arc::clone(&self.state);
