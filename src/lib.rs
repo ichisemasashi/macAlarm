@@ -20,4 +20,6 @@ pub mod settings;
 pub mod single_instance;
 #[cfg(target_os = "macos")]
 pub mod system_clock;
+#[cfg(target_os = "macos")]
+pub mod system_events;
 pub mod volume;
