@@ -125,7 +125,14 @@ impl SystemNotifier {
     /// 初回の起動で、通知の許可を求める。結果は、あとで `is_authorized` に反映される。
     pub fn request_authorization(&self) {
         let state = Arc::clone(&self.state);
-        let block = RcBlock::new(move |granted: objc2::runtime::Bool, _error: *mut NSError| {
+        let block = RcBlock::new(move |granted: objc2::runtime::Bool, error: *mut NSError| {
+            // SAFETY: 渡されるのは、有効な `NSError` か null である。
+            if let Some(error) = unsafe { error.as_ref() } {
+                eprintln!(
+                    "通知の許可を求められませんでした: {}",
+                    error.localizedDescription()
+                );
+            }
             state.store(
                 if granted.as_bool() { GRANTED } else { DENIED },
                 Ordering::SeqCst,
