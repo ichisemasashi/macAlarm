@@ -10,9 +10,12 @@ pub mod clock;
 pub mod datetime;
 pub mod device;
 pub mod engine;
+pub mod file_log;
 pub mod interval;
 pub mod log;
 pub mod notify;
 pub mod settings;
 pub mod single_instance;
+#[cfg(target_os = "macos")]
+pub mod system_clock;
 pub mod volume;
