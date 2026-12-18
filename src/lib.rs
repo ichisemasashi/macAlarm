@@ -22,4 +22,6 @@ pub mod single_instance;
 pub mod system_clock;
 #[cfg(target_os = "macos")]
 pub mod system_events;
+#[cfg(target_os = "macos")]
+pub mod system_notifier;
 pub mod volume;

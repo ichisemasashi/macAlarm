@@ -93,10 +93,19 @@ mod tests {
             Err(LockError::AlreadyRunning)
         ));
         drop(first);
-        assert!(
-            InstanceLock::acquire(&path).is_ok(),
-            "1 つ目の終了後は取得できる"
-        );
+        // 他のテストが子プロセスを起動する瞬間は、その子がファイルを一時的に引き継ぎ、
+        // ロックの解放が少し遅れることがある。短い時間だけ待って、取得し直す。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let reacquired = loop {
+            if InstanceLock::acquire(&path).is_ok() {
+                break true;
+            }
+            if std::time::Instant::now() > deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(reacquired, "1 つ目の終了後は取得できる");
     }
 
     #[test]
