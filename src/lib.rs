@@ -8,6 +8,8 @@
 pub mod audio;
 pub mod clock;
 pub mod datetime;
+#[cfg(target_os = "macos")]
+pub mod defaults_store;
 pub mod device;
 pub mod engine;
 pub mod file_log;
