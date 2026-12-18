@@ -15,6 +15,8 @@ pub mod engine;
 pub mod file_log;
 pub mod interval;
 pub mod log;
+#[cfg(target_os = "macos")]
+pub mod login_item;
 pub mod notify;
 pub mod settings;
 pub mod single_instance;

@@ -12,6 +12,7 @@ block2 = "0.6.2"
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3.2"
+objc2-service-management = "0.3.2"
 objc2-user-notifications = "0.3.2"
 
 # 分散通知はメインスレッドの実行ループに届くため、メインスレッドで動かす専用のテストにする。
