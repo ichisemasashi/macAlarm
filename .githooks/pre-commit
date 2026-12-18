@@ -1,0 +1,20 @@
+#!/bin/sh
+# コミット前に、macOS が exFAT などに作る AppleDouble ファイル（._*）を削除する。
+# あわせて、._* がステージされていた場合はコミットを止める。
+#
+# 有効にする: git config core.hooksPath .githooks（scripts/setup-hooks.sh でも可）
+
+root=$(git rev-parse --show-toplevel) || exit 1
+cd "$root" || exit 1
+
+# 1. 作業フォルダの ._* を削除する（.git の中は触らない）
+find . -name '._*' -not -path './.git/*' -type f -delete
+
+# 2. ._* がインデックスに入っていたら止める（.gitignore をすり抜けて追加された場合）
+staged=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '(^|/)\._' || true)
+if [ -n "$staged" ]; then
+  echo "エラー: AppleDouble ファイル（._*）がステージされています。" >&2
+  echo "$staged" | sed 's/^/  /' >&2
+  echo "git rm --cached <ファイル> で外してから、もう一度コミットしてください。" >&2
+  exit 1
+fi
