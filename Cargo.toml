@@ -5,7 +5,9 @@ edition = "2024"
 description = "メニューバーに常駐し、一定の間隔で音声を再生する macOS アプリ"
 # 試作（spikes/）は、このパッケージとは別に管理する。
 [dependencies]
+cpal = "0.18.2"
 libc = "0.2.191"
+symphonia = { version = "0.6.1", features = ["wav", "aiff", "isomp4", "mp3", "flac", "aac", "alac", "pcm", "id3v1", "id3v2"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"

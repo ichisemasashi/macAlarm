@@ -6,8 +6,10 @@
 //! 差し替える（docs/TEST_SPEC.md の 4 章）。
 
 pub mod audio;
+pub mod audio_out;
 pub mod clock;
 pub mod datetime;
+pub mod decode;
 #[cfg(target_os = "macos")]
 pub mod defaults_store;
 pub mod device;
