@@ -1,0 +1,906 @@
+//! アプリ本体。メニューバー、設定画面、ログ画面を持ち、エンジンとつなぐ（SPEC 2）。
+//!
+//! 構成（docs/SPEC.md 11.1 の試作の方針に従う）:
+//! - `eframe` が回すイベントループの上で、`tray-icon` のメニューバー項目が動く。
+//! - タイマー（`Engine::tick`）とシステムの出来事の受け渡しは、別スレッドで回す。
+//!   画面がすべて閉じていても止まらない。
+//! - 設定画面（ルートのウィンドウ）は、閉じても終了せず、隠すだけにする。終了はメニューだけ。
+
+use crate::audio_out::{CpalDevices, CpalPlayer};
+use crate::defaults_store::UserDefaultsStore;
+use crate::device::{self, DeviceChoice, DeviceList};
+use crate::engine::{Deps, Engine, Problem, State};
+use crate::file_log::FileLogStore;
+use crate::interval::{Hms, IntervalError};
+use crate::log::{Entry, Level, LogStore};
+use crate::login_item;
+use crate::notify::{Notification, Notifier, NotifyError};
+use crate::settings::AudioFile;
+use crate::single_instance::{InstanceLock, LockError, report_already_running};
+use crate::system_clock::{LocalClock, UptimeClock};
+use crate::system_events::{SystemEvent, SystemEventObserver};
+use crate::system_notifier::SystemNotifier;
+use eframe::egui;
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use objc2_foundation::{MainThreadMarker, NSDate, NSRunLoop};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+
+const ICON_STOPPED: &[u8] = include_bytes!("../assets/icons/menubar/menubar-stopped@2x.png");
+const ICON_RUNNING: &[u8] = include_bytes!("../assets/icons/menubar/menubar-running@2x.png");
+const ICON_ERROR: &[u8] = include_bytes!("../assets/icons/menubar/menubar-error@2x.png");
+const JP_FONT: &str = "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc";
+
+const ID_START: &str = "start";
+const ID_STOP: &str = "stop";
+const ID_SETTINGS: &str = "settings";
+const ID_LOG: &str = "log";
+const ID_QUIT: &str = "quit";
+
+/// タイマーを確かめる間隔。発火の精度（1 秒以内）に対して十分に短くする。
+const TICK_INTERVAL: Duration = Duration::from_millis(250);
+/// デバイスの一覧と通知の権限を確かめ直す間隔。
+const SLOW_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// ファイルの置き場所。
+pub struct Paths {
+    pub log_dir: PathBuf,
+    pub lock_path: PathBuf,
+}
+
+impl Paths {
+    /// `~/Library/Application Support/macAlarm/` の下。
+    pub fn standard() -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let base = home.join("Library/Application Support/macAlarm");
+        Paths {
+            log_dir: base.join("logs"),
+            lock_path: base.join("macalarm.lock"),
+        }
+    }
+}
+
+type SharedEngine = Arc<Mutex<Engine>>;
+
+fn lock(engine: &SharedEngine) -> MutexGuard<'_, Engine> {
+    engine.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `.app` の外（`cargo run` など）では通知を使えない。そのときの代わりの通知器。
+struct UnavailableNotifier;
+
+impl Notifier for UnavailableNotifier {
+    fn is_authorized(&self) -> bool {
+        false
+    }
+    fn send(&mut self, _notification: &Notification) -> Result<(), NotifyError> {
+        Ok(())
+    }
+}
+
+/// 実行ループを、しばらく回す（通知の送信など、非同期の処理を終わらせるため）。
+fn pump(duration: Duration) {
+    let until = NSDate::dateWithTimeIntervalSinceNow(duration.as_secs_f64());
+    NSRunLoop::currentRunLoop().runUntilDate(&until);
+}
+
+/// 2 つ目の起動の処理（SPEC 2.3）。E6 を通知して、ログに記録し、すぐに終わる。
+fn run_second_instance(paths: &Paths) -> i32 {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return 1;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let (clicks, _unused) = channel();
+    let wall = LocalClock::new();
+    let token = format!(
+        "{}-{}",
+        std::process::id(),
+        crate::clock::WallClock::now(&wall).compact_string()
+    );
+    let mut notifier: Box<dyn Notifier> = match SystemNotifier::new(clicks) {
+        Ok(n) => Box::new(n),
+        Err(_) => Box::new(UnavailableNotifier),
+    };
+    match FileLogStore::new(&paths.log_dir) {
+        Ok(mut log) => report_already_running(&mut *notifier, &mut log, &wall, &token),
+        Err(_) => {
+            let mut log = crate::log::MemoryLog::new();
+            report_already_running(&mut *notifier, &mut log, &wall, &token);
+        }
+    }
+    // 通知は非同期で送られるため、終わるまで少し待つ。
+    pump(Duration::from_millis(1_500));
+    eprintln!("macAlarm はすでに起動しています。");
+    2
+}
+
+/// アプリを起動する。戻り値は、プロセスの終了コード。
+pub fn run() -> i32 {
+    let paths = Paths::standard();
+    let instance_lock = match InstanceLock::acquire(&paths.lock_path) {
+        Ok(l) => l,
+        Err(LockError::AlreadyRunning) => return run_second_instance(&paths),
+        Err(LockError::Io(e)) => {
+            eprintln!("ロックファイルを使えません: {e}");
+            return 1;
+        }
+    };
+
+    let (tx, rx) = channel::<AppEvent>();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("macAlarm 設定")
+            .with_inner_size([460.0, 430.0])
+            .with_visible(false),
+        event_loop_builder: Some(Box::new(|builder| {
+            // Dock にアイコンを出さない（`.app` では `LSUIElement` も設定する）。
+            builder.with_activation_policy(ActivationPolicy::Accessory);
+        })),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "macAlarm",
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, paths, tx, rx)))),
+    );
+    drop(instance_lock);
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("異常終了しました: {e}");
+            1
+        }
+    }
+}
+
+enum AppEvent {
+    Menu(MenuEvent),
+    /// エンジンの状態が変わった。
+    Refresh(Snapshot),
+    /// 通知がクリックされた（ログ画面を開く）。
+    OpenLog,
+}
+
+/// メニューに出す内容。変わったときだけ、メニューを作り直す。
+#[derive(Clone, Debug, PartialEq)]
+struct Snapshot {
+    state: State,
+    status: String,
+    can_start: bool,
+    can_stop: bool,
+    warning: Option<String>,
+    notifications_off: bool,
+}
+
+impl Snapshot {
+    fn of(engine: &Engine) -> Self {
+        Snapshot {
+            state: engine.state(),
+            status: engine.status_text(),
+            can_start: engine.can_start(),
+            can_stop: engine.can_stop(),
+            warning: engine.warning().map(str::to_string),
+            notifications_off: engine.notifications_off(),
+        }
+    }
+}
+
+fn load_icon(png: &[u8]) -> Icon {
+    let img = image::load_from_memory(png).expect("アイコン").into_rgba8();
+    let (w, h) = img.dimensions();
+    Icon::from_rgba(img.into_raw(), w, h).expect("アイコン")
+}
+
+fn install_japanese_font(ctx: &egui::Context) {
+    let Ok(bytes) = std::fs::read(JP_FONT) else {
+        eprintln!("日本語フォントを読み込めませんでした: {JP_FONT}");
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("jp".into(), Arc::new(egui::FontData::from_owned(bytes)));
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, "jp".into());
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn build_menu(snapshot: &Snapshot) -> Menu {
+    let menu = Menu::new();
+    let add = |item: &dyn tray_icon::menu::IsMenuItem| {
+        let _ = menu.append(item);
+    };
+    add(&MenuItem::new(
+        format!("状態: {}", snapshot.status),
+        false,
+        None,
+    ));
+    if let Some(warning) = &snapshot.warning {
+        add(&MenuItem::new(format!("警告: {warning}"), false, None));
+    }
+    if snapshot.notifications_off {
+        add(&MenuItem::new(
+            "警告: 通知がオフになっています",
+            false,
+            None,
+        ));
+    }
+    add(&PredefinedMenuItem::separator());
+    add(&MenuItem::with_id(
+        ID_START,
+        "開始",
+        snapshot.can_start,
+        None,
+    ));
+    add(&MenuItem::with_id(ID_STOP, "停止", snapshot.can_stop, None));
+    add(&PredefinedMenuItem::separator());
+    add(&MenuItem::with_id(ID_SETTINGS, "設定…", true, None));
+    add(&MenuItem::with_id(ID_LOG, "ログ…", true, None));
+    add(&PredefinedMenuItem::separator());
+    add(&MenuItem::with_id(ID_QUIT, "終了", true, None));
+    menu
+}
+
+/// 画面での操作。ロックを短く保つため、描画のあとにまとめて実行する。
+enum Action {
+    SetInterval(u64),
+    PickAudio,
+    SetDevice(DeviceChoice),
+    SetVolume(i64),
+    SetLaunchAtLogin(bool),
+    Start,
+    Stop,
+}
+
+/// 設定画面の描画に使う、エンジンの状態の写し。
+struct SettingsView {
+    interval_secs: Option<u64>,
+    audio: Option<AudioFile>,
+    audio_duration: Option<Duration>,
+    device: DeviceChoice,
+    volume: u8,
+    launch_at_login: bool,
+    problems: Vec<Problem>,
+    status: String,
+    can_start: bool,
+    can_stop: bool,
+}
+
+impl SettingsView {
+    fn of(engine: &Engine) -> Self {
+        let settings = engine.settings();
+        SettingsView {
+            interval_secs: settings.interval_secs,
+            audio: settings.audio.clone(),
+            audio_duration: engine.audio_duration(),
+            device: settings.device.clone(),
+            volume: settings.volume,
+            launch_at_login: settings.launch_at_login,
+            problems: engine.problems(),
+            status: engine.status_text(),
+            can_start: engine.can_start(),
+            can_stop: engine.can_stop(),
+        }
+    }
+}
+
+struct App {
+    engine: SharedEngine,
+    rx: Receiver<AppEvent>,
+    tray: TrayIcon,
+    snapshot: Snapshot,
+    /// 破棄すると、スリープ・ロックの検知が止まる。
+    _observer: SystemEventObserver,
+    quitting: bool,
+    frames: u64,
+    settings_visible: bool,
+
+    // 設定画面の入力の途中の状態
+    hms: (u64, u64, u64),
+    interval_error: Option<IntervalError>,
+    interval_synced: bool,
+    devices: Vec<DeviceChoice>,
+    devices_checked: Instant,
+    login_error: Option<String>,
+
+    // ログ画面
+    log_open: bool,
+    log_store: Option<FileLogStore>,
+    log_filter: Option<Level>,
+    log_entries: Vec<Entry>,
+    log_loaded: Option<Instant>,
+    log_confirm_clear: bool,
+}
+
+impl App {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        paths: Paths,
+        tx: Sender<AppEvent>,
+        rx: Receiver<AppEvent>,
+    ) -> Self {
+        install_japanese_font(&cc.egui_ctx);
+
+        // 通知（`.app` として起動していないと使えない）。
+        let (click_tx, click_rx) = channel::<String>();
+        let notifier: Box<dyn Notifier> = match SystemNotifier::new(click_tx) {
+            Ok(n) => {
+                n.request_authorization();
+                Box::new(n)
+            }
+            Err(e) => {
+                eprintln!("{}", e.0);
+                Box::new(UnavailableNotifier)
+            }
+        };
+
+        let log: Box<dyn LogStore> = match FileLogStore::new(&paths.log_dir) {
+            Ok(l) => Box::new(l),
+            Err(e) => {
+                eprintln!("ログの保存先を作れません: {e}");
+                Box::new(crate::log::MemoryLog::new())
+            }
+        };
+        let engine = Engine::new(Deps {
+            clock: Box::new(UptimeClock::new()),
+            wall: Box::new(LocalClock::new()),
+            player: Box::new(CpalPlayer::new()),
+            devices: Box::new(CpalDevices),
+            notifier,
+            store: Box::new(UserDefaultsStore::standard()),
+            log,
+        });
+        let engine: SharedEngine = Arc::new(Mutex::new(engine));
+
+        // 「ログイン時に起動」は、システム側の状態を正とする（システム設定で変えられるため）。
+        {
+            let mut e = lock(&engine);
+            let registered = login_item::is_registered();
+            if e.settings().launch_at_login != registered {
+                e.set_launch_at_login(registered);
+            }
+            e.refresh_notification_status();
+        }
+
+        // スリープ・ロックの検知。通知はメインスレッドの実行ループに届く。
+        let (sys_tx, sys_rx) = channel::<SystemEvent>();
+        let observer = SystemEventObserver::start(sys_tx);
+
+        // メニューのイベントは別のスレッドから来るので、チャネルに積んで `egui` を起こす。
+        let ctx = cc.egui_ctx.clone();
+        let menu_tx = tx.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |event| {
+            let _ = menu_tx.send(AppEvent::Menu(event));
+            ctx.request_repaint();
+        })));
+
+        let snapshot = Snapshot::of(&lock(&engine));
+        let tray = TrayIconBuilder::new()
+            .with_menu(Box::new(build_menu(&snapshot)))
+            .with_icon_templated(load_icon(icon_for(snapshot.state)))
+            .with_tooltip("macAlarm")
+            .build()
+            .expect("メニューバーのアイコンを作れません");
+
+        spawn_ticker(
+            Arc::clone(&engine),
+            sys_rx,
+            click_rx,
+            tx,
+            cc.egui_ctx.clone(),
+            snapshot.clone(),
+        );
+
+        let log_store = FileLogStore::new(&paths.log_dir).ok();
+        App {
+            engine,
+            rx,
+            tray,
+            snapshot,
+            _observer: observer,
+            quitting: false,
+            frames: 0,
+            settings_visible: false,
+            hms: (0, 0, 0),
+            interval_error: None,
+            interval_synced: false,
+            devices: Vec::new(),
+            devices_checked: Instant::now() - Duration::from_secs(60),
+            login_error: None,
+            log_open: false,
+            log_store,
+            log_filter: None,
+            log_entries: Vec::new(),
+            log_loaded: None,
+            log_confirm_clear: false,
+        }
+    }
+
+    fn apply_snapshot(&mut self, snapshot: Snapshot) {
+        if snapshot == self.snapshot {
+            return;
+        }
+        if snapshot.state != self.snapshot.state {
+            let _ = self
+                .tray
+                .set_icon_templated(Some(load_icon(icon_for(snapshot.state))));
+        }
+        self.tray.set_menu(Some(Box::new(build_menu(&snapshot))));
+        self.snapshot = snapshot;
+    }
+
+    fn refresh_from_engine(&mut self) {
+        let snapshot = Snapshot::of(&lock(&self.engine));
+        self.apply_snapshot(snapshot);
+    }
+
+    fn show_settings(&mut self, ctx: &egui::Context) {
+        self.settings_visible = true;
+        // 開くたびに、保存されている値から入力欄を作り直す。
+        self.interval_synced = false;
+        self.login_error = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn show_log(&mut self, ctx: &egui::Context) {
+        self.log_open = true;
+        self.log_loaded = None;
+        // ルートが隠れていると `ui()` が呼ばれず、ログ画面を作れないため、1 回だけ描画を要求する。
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        ctx.request_repaint();
+    }
+
+    fn handle_events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                AppEvent::Refresh(snapshot) => self.apply_snapshot(snapshot),
+                AppEvent::OpenLog => self.show_log(ctx),
+                AppEvent::Menu(e) => match e.id.0.as_str() {
+                    ID_START => self.perform(Action::Start),
+                    ID_STOP => self.perform(Action::Stop),
+                    ID_SETTINGS => self.show_settings(ctx),
+                    ID_LOG => self.show_log(ctx),
+                    ID_QUIT => {
+                        lock(&self.engine).shutdown();
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    fn perform(&mut self, action: Action) {
+        match action {
+            Action::Start => {
+                let _ = lock(&self.engine).start();
+            }
+            Action::Stop => lock(&self.engine).stop(),
+            Action::SetInterval(secs) => lock(&self.engine).set_interval(Some(secs)),
+            Action::SetDevice(device) => lock(&self.engine).set_device(device),
+            Action::SetVolume(percent) => lock(&self.engine).set_volume(percent),
+            Action::SetLaunchAtLogin(on) => {
+                // 実際の登録に成功したときだけ、設定に反映する。
+                match login_item::set_registered(on) {
+                    Ok(()) => {
+                        self.login_error = None;
+                        lock(&self.engine).set_launch_at_login(on);
+                    }
+                    Err(e) => self.login_error = Some(e),
+                }
+            }
+            Action::PickAudio => {
+                // ダイアログを開いている間は、エンジンのロックを持たない。
+                let picked = rfd::FileDialog::new()
+                    .set_title("音声ファイルを選ぶ")
+                    .add_filter(
+                        "音声ファイル",
+                        &["wav", "aiff", "aif", "mp3", "flac", "m4a"],
+                    )
+                    .pick_file();
+                if let Some(path) = picked {
+                    lock(&self.engine).set_audio(Some(AudioFile::new(path)));
+                }
+            }
+        }
+        self.refresh_from_engine();
+    }
+
+    fn draw_settings(&mut self, ui: &mut egui::Ui) {
+        let view = SettingsView::of(&lock(&self.engine));
+        if !self.interval_synced {
+            let hms = Hms::from_secs(view.interval_secs.unwrap_or(0));
+            self.hms = (hms.hours, u64::from(hms.minutes), u64::from(hms.seconds));
+            self.interval_error = None;
+            self.interval_synced = true;
+        }
+        if self.devices_checked.elapsed() > SLOW_CHECK_INTERVAL {
+            self.devices = device::choices(&CpalDevices);
+            self.devices_checked = Instant::now();
+        }
+
+        let mut actions: Vec<Action> = Vec::new();
+        let red = egui::Color32::from_rgb(200, 40, 60);
+        let grey = egui::Color32::GRAY;
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.heading("設定");
+            ui.add_space(6.0);
+            egui::Grid::new("settings")
+                .num_columns(2)
+                .spacing([14.0, 12.0])
+                .show(ui, |ui| {
+                    // 間隔
+                    ui.label("間隔");
+                    ui.vertical(|ui| {
+                        let before = self.hms;
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut self.hms.0).range(0..=99_999u64));
+                            ui.label("時間");
+                            ui.add(egui::DragValue::new(&mut self.hms.1).range(0..=59u64));
+                            ui.label("分");
+                            ui.add(egui::DragValue::new(&mut self.hms.2).range(0..=59u64));
+                            ui.label("秒");
+                        });
+                        if self.hms != before {
+                            match Hms::new(self.hms.0, self.hms.1, self.hms.2) {
+                                Ok(hms) => {
+                                    self.interval_error = None;
+                                    if let Some(secs) = hms.total_secs() {
+                                        actions.push(Action::SetInterval(secs));
+                                    }
+                                }
+                                Err(e) => self.interval_error = Some(e),
+                            }
+                        }
+                        if let Some(e) = self.interval_error {
+                            ui.colored_label(red, e.to_string());
+                        } else {
+                            for p in &view.problems {
+                                if matches!(
+                                    p,
+                                    Problem::IntervalMissing | Problem::IntervalTooShort { .. }
+                                ) {
+                                    ui.colored_label(red, p.message());
+                                }
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    // 音声
+                    ui.label("音声");
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("選ぶ…").clicked() {
+                                actions.push(Action::PickAudio);
+                            }
+                            match &view.audio {
+                                Some(audio) => {
+                                    let mut text = audio.file_name();
+                                    if let Some(d) = view.audio_duration {
+                                        text.push_str(&format!(
+                                            "（{} 秒）",
+                                            crate::notify::format_secs_one_decimal_ceil(d)
+                                        ));
+                                    }
+                                    ui.label(text);
+                                }
+                                None => {
+                                    ui.colored_label(grey, "未設定");
+                                }
+                            }
+                        });
+                        for p in &view.problems {
+                            if matches!(
+                                p,
+                                Problem::AudioMissing
+                                    | Problem::AudioNotFound
+                                    | Problem::AudioUnreadable(_)
+                            ) {
+                                ui.colored_label(red, p.message());
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    // 出力デバイス
+                    ui.label("出力デバイス");
+                    egui::ComboBox::from_id_salt("device")
+                        .selected_text(view.device.label())
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            let mut choices = self.devices.clone();
+                            if choices.is_empty() {
+                                choices.push(DeviceChoice::System);
+                            }
+                            for choice in choices {
+                                let selected = choice == view.device;
+                                if ui.selectable_label(selected, choice.label()).clicked()
+                                    && !selected
+                                {
+                                    actions.push(Action::SetDevice(choice));
+                                }
+                            }
+                        });
+                    ui.end_row();
+
+                    // 音量
+                    ui.label("音量");
+                    ui.horizontal(|ui| {
+                        let mut volume = i64::from(view.volume);
+                        let a = ui.add(
+                            egui::DragValue::new(&mut volume)
+                                .range(0..=100)
+                                .suffix(" %"),
+                        );
+                        let b = ui.add(egui::Slider::new(&mut volume, 0..=100).show_value(false));
+                        if a.changed() || b.changed() {
+                            actions.push(Action::SetVolume(volume));
+                        }
+                    });
+                    ui.end_row();
+
+                    // ログイン時に起動
+                    ui.label("ログイン時");
+                    ui.vertical(|ui| {
+                        let mut on = view.launch_at_login;
+                        if ui.checkbox(&mut on, "ログイン時に起動する").changed() {
+                            actions.push(Action::SetLaunchAtLogin(on));
+                        }
+                        if let Some(e) = &self.login_error {
+                            ui.colored_label(red, format!("切り替えられませんでした: {e}"));
+                        }
+                    });
+                    ui.end_row();
+                });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(format!("状態: {}", view.status));
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(view.can_start, egui::Button::new("開始"))
+                    .clicked()
+                {
+                    actions.push(Action::Start);
+                }
+                if ui
+                    .add_enabled(view.can_stop, egui::Button::new("停止"))
+                    .clicked()
+                {
+                    actions.push(Action::Stop);
+                }
+            });
+            ui.add_space(4.0);
+            ui.colored_label(
+                grey,
+                "設定は、変更するとすぐに保存されます。間隔・音声・出力デバイスを変えると、タイマーは止まります。",
+            );
+        });
+
+        for action in actions {
+            self.perform(action);
+        }
+    }
+
+    fn reload_log(&mut self) {
+        if let Some(store) = &self.log_store {
+            self.log_entries = store.entries(self.log_filter);
+        }
+        self.log_loaded = Some(Instant::now());
+    }
+
+    fn draw_log_window(&mut self, ctx: &egui::Context) {
+        if self
+            .log_loaded
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(1))
+        {
+            self.reload_log();
+        }
+        let entries = self.log_entries.clone();
+        let mut filter = self.log_filter;
+        let mut confirm = self.log_confirm_clear;
+        let mut clear = false;
+        let mut close = false;
+
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("log"),
+            egui::ViewportBuilder::default()
+                .with_title("macAlarm ログ")
+                .with_inner_size([640.0, 380.0]),
+            |ui, _class| {
+                if ui.input(|i| i.viewport().close_requested()) {
+                    close = true;
+                }
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (label, value) in [
+                            ("すべて", None),
+                            ("情報", Some(Level::Info)),
+                            ("警告", Some(Level::Warn)),
+                            ("エラー", Some(Level::Error)),
+                        ] {
+                            ui.selectable_value(&mut filter, value, label);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if confirm {
+                                if ui.button("やめる").clicked() {
+                                    confirm = false;
+                                }
+                                if ui.button("本当に消去する").clicked() {
+                                    clear = true;
+                                    confirm = false;
+                                }
+                            } else if ui.button("ログを消去…").clicked() {
+                                confirm = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if entries.is_empty() {
+                                ui.colored_label(egui::Color32::GRAY, "ログはありません。");
+                            }
+                            for entry in &entries {
+                                let color = match entry.level {
+                                    Level::Info => ui.visuals().text_color(),
+                                    Level::Warn => egui::Color32::from_rgb(200, 130, 0),
+                                    Level::Error => egui::Color32::from_rgb(200, 40, 60),
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.monospace(format!(
+                                        "{} {}",
+                                        entry.at.date,
+                                        entry.at.time_string()
+                                    ));
+                                    ui.colored_label(color, entry.level.label());
+                                    ui.colored_label(color, &entry.message);
+                                });
+                            }
+                        });
+                });
+            },
+        );
+
+        if filter != self.log_filter {
+            self.log_filter = filter;
+            self.reload_log();
+        }
+        self.log_confirm_clear = confirm;
+        if clear {
+            if let Some(store) = &mut self.log_store {
+                store.clear();
+            }
+            lock(&self.engine).record_info("ログを消去しました");
+            self.reload_log();
+        }
+        if close {
+            self.log_open = false;
+            self.log_confirm_clear = false;
+        }
+        // ログは、開いている間、少しずつ増える。
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+}
+
+fn icon_for(state: State) -> &'static [u8] {
+    match state {
+        State::Stopped => ICON_STOPPED,
+        State::Running => ICON_RUNNING,
+        State::Error(_) => ICON_ERROR,
+    }
+}
+
+/// タイマーとシステムの出来事を処理するスレッド。画面がすべて閉じていても動く。
+fn spawn_ticker(
+    engine: SharedEngine,
+    sys_rx: Receiver<SystemEvent>,
+    click_rx: Receiver<String>,
+    tx: Sender<AppEvent>,
+    ctx: egui::Context,
+    initial: Snapshot,
+) {
+    std::thread::Builder::new()
+        .name("macalarm-timer".to_string())
+        .spawn(move || {
+            let mut devices = CpalDevices.list();
+            let mut last_slow = Instant::now();
+            let mut last = initial;
+            loop {
+                std::thread::sleep(TICK_INTERVAL);
+                let mut opened_log = false;
+                while let Ok(identifier) = click_rx.try_recv() {
+                    if crate::system_notifier::is_error_identifier(&identifier) {
+                        opened_log = true;
+                    }
+                }
+                let snapshot = {
+                    let mut e = lock(&engine);
+                    while let Ok(event) = sys_rx.try_recv() {
+                        match event {
+                            SystemEvent::Sleep => e.on_sleep(),
+                            SystemEvent::Wake => e.on_wake(),
+                            SystemEvent::Lock => e.on_lock(),
+                            SystemEvent::Unlock => e.on_unlock(),
+                        }
+                    }
+                    e.tick();
+                    if last_slow.elapsed() >= SLOW_CHECK_INTERVAL {
+                        last_slow = Instant::now();
+                        let now = CpalDevices.list();
+                        if now != devices {
+                            devices = now;
+                            e.on_devices_changed();
+                        }
+                        e.refresh_notification_status();
+                    }
+                    Snapshot::of(&e)
+                };
+                let mut wake = false;
+                if snapshot != last {
+                    last = snapshot.clone();
+                    let _ = tx.send(AppEvent::Refresh(snapshot));
+                    wake = true;
+                }
+                if opened_log {
+                    let _ = tx.send(AppEvent::OpenLog);
+                    wake = true;
+                }
+                if wake {
+                    ctx.request_repaint();
+                }
+            }
+        })
+        .expect("タイマー用のスレッドを作れません");
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_events(ctx);
+
+        // 設定画面（ルート）を閉じても終了させず、隠すだけにする。
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.settings_visible = false;
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // `eframe` は最初の描画のあとにルートを必ず表示するため、2 フレーム目で隠す。
+        self.frames += 1;
+        if self.frames == 1 {
+            ui.ctx().request_repaint();
+        } else if self.frames == 2 && !self.settings_visible {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        self.draw_settings(ui);
+        if self.log_open {
+            let ctx = ui.ctx().clone();
+            self.draw_log_window(&ctx);
+        }
+    }
+}

@@ -585,6 +585,24 @@ fn ut_7_07_without_permission_everything_else_works() {
 }
 
 #[test]
+fn ut_7_07_permission_is_rechecked_without_sending() {
+    let mut r = rig();
+    assert!(!r.engine.notifications_off());
+    r.notifier.set_authorized(false);
+    r.engine.refresh_notification_status();
+    assert!(r.engine.notifications_off(), "拒否されたら、警告を出す");
+    r.engine.refresh_notification_status();
+    assert_eq!(
+        r.log.messages(Level::Warn).len(),
+        1,
+        "警告のログは 1 回だけ"
+    );
+    r.notifier.set_authorized(true);
+    r.engine.refresh_notification_status();
+    assert!(!r.engine.notifications_off(), "許可に戻れば、警告を消す");
+}
+
+#[test]
 fn ut_7_08_a_failing_notifier_does_not_stop_playback() {
     let mut r = Rig::started(5, "/a.wav");
     r.notifier.set_fail(true);

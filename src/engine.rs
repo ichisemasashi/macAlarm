@@ -154,6 +154,16 @@ impl Engine {
         self.notifications_off
     }
 
+    /// 通知の権限の状態を確かめ直す。拒否されていれば、メニューに警告を出す（SPEC 7.1）。
+    /// 許可に戻っていれば、警告を消す。拒否に変わったときだけ、ログに記録する。
+    pub fn refresh_notification_status(&mut self) {
+        let authorized = self.deps.notifier.is_authorized();
+        if !authorized && !self.notifications_off {
+            self.log(Level::Warn, "通知がオフになっています");
+        }
+        self.notifications_off = !authorized;
+    }
+
     /// 最後のエラーの詳細（ログ画面と同じ内容）。
     pub fn last_error_detail(&self) -> Option<&str> {
         self.last_error_detail.as_deref()
@@ -327,6 +337,11 @@ impl Engine {
     pub fn set_launch_at_login(&mut self, on: bool) {
         self.settings.launch_at_login = on;
         self.settings_changed("ログイン時に起動");
+    }
+
+    /// 画面からの操作など、エンジンの外で起きた出来事を、情報としてログに残す。
+    pub fn record_info(&mut self, message: &str) {
+        self.log(Level::Info, message);
     }
 
     /// 終了の記録。

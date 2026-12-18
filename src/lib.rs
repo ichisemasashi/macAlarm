@@ -5,6 +5,8 @@
 //! `settings`・`device`・`log` の各トレイトとして切り出してあり、テストでは偽の実装に
 //! 差し替える（docs/TEST_SPEC.md の 4 章）。
 
+#[cfg(target_os = "macos")]
+pub mod app;
 pub mod audio;
 pub mod audio_out;
 pub mod clock;
