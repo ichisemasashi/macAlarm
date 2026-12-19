@@ -119,9 +119,9 @@ fn mt_3_09_idle_resources_while_stopped() {
     assert_idle_resources(app.pid(), "停止中");
 }
 
-/// 10 秒ごとに測った CPU 使用率（`ps` の値）と物理フットプリントが、どれも基準未満であること
-/// （TEST_SPEC 7.2 MT-3-09）。山が出たときに原因を調べやすいよう、1% 以上の時刻と、
-/// CPU の期間の平均、起動直後を含めたフットプリントの最大も表示する。
+/// 10 秒ごとの区間の CPU 使用率（CPU 時間の増え方 ÷ 経過時間）と、物理フットプリントが、
+/// どれも基準未満であること（TEST_SPEC 7.2 MT-3-09）。山が出たときに原因を調べやすいよう、
+/// 1% 以上の時刻と、CPU の期間の平均、起動直後を含めたフットプリントの最大も表示する。
 fn assert_idle_resources(pid: u32, label: &str) {
     if cfg!(debug_assertions) {
         panic!(
@@ -134,23 +134,30 @@ fn assert_idle_resources(pid: u32, label: &str) {
     let begin = Instant::now();
     let first = usage(pid).expect("測れませんでした");
     let mut last = first;
+    let mut last_at = begin;
     let mut max_cpu = 0.0_f64;
     let mut max_footprint = first.footprint_bytes;
     let mut footprints = vec![first.footprint_bytes];
     loop {
         std::thread::sleep(Duration::from_secs(10).min(period));
         let Some(now) = usage(pid) else { break };
-        if now.cpu_percent >= 1.0 {
+        let at = Instant::now();
+        // `ps` の %cpu は、減衰しながら平均する見積もりで、短い山を大きく見せる（実際の約 5 倍に
+        // なることがある）。そのため、区間ごとの CPU 時間の増え方から、実際の使用率を求める。
+        let window =
+            (now.cpu_time - last.cpu_time).as_secs_f64() / (at - last_at).as_secs_f64() * 100.0;
+        if window >= 1.0 || now.cpu_percent >= 1.0 {
             println!(
-                "{label}: {:?} 時点で CPU {}%",
+                "{label}: {:?} 時点の区間の CPU {window:.2}%（参考: ps の値 {}%）",
                 begin.elapsed(),
                 now.cpu_percent
             );
         }
-        max_cpu = max_cpu.max(now.cpu_percent);
+        max_cpu = max_cpu.max(window);
         max_footprint = max_footprint.max(now.footprint_bytes);
         footprints.push(now.footprint_bytes);
         last = now;
+        last_at = at;
         if begin.elapsed() >= period {
             break;
         }
@@ -167,11 +174,11 @@ fn assert_idle_resources(pid: u32, label: &str) {
         series.join(" ")
     );
     println!(
-        "{label}: {elapsed:.0} 秒、CPU 最大 {max_cpu}%（平均 {average:.2}%）、メモリ最大 {:.1} MB（起動直後を含む最大 {:.1} MB）",
+        "{label}: {elapsed:.0} 秒、CPU 最大 {max_cpu:.2}%（平均 {average:.2}%）、メモリ最大 {:.1} MB（起動直後を含む最大 {:.1} MB）",
         mb(max_footprint),
         mb(last.lifetime_max_footprint_bytes)
     );
-    assert!(max_cpu < 1.0, "{label} の CPU: {max_cpu}%");
+    assert!(max_cpu < 1.0, "{label} の CPU: {max_cpu:.2}%");
     assert!(
         mb(max_footprint) < 100.0,
         "{label} のメモリ: {:.1} MB",
