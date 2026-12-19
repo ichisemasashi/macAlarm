@@ -218,40 +218,80 @@ fn install_japanese_font(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn build_menu(snapshot: &Snapshot) -> Menu {
-    let menu = Menu::new();
-    let add = |item: &dyn tray_icon::menu::IsMenuItem| {
-        let _ = menu.append(item);
-    };
-    add(&MenuItem::new(
-        format!("状態: {}", snapshot.status),
-        false,
-        None,
-    ));
-    if let Some(warning) = &snapshot.warning {
-        add(&MenuItem::new(format!("警告: {warning}"), false, None));
+/// メニューバーのメニュー。
+///
+/// メニューを開いている間に作り直すと、開いたメニューが閉じて選べなくなる（間隔が短いと
+/// 毎秒起きる）。そのため、一度だけ作り、項目の文字と有効・無効だけを書き換える。
+/// 警告の項目は、出すか出さないかが変わったときだけ、差し込む・取り除く。
+struct TrayMenu {
+    menu: Menu,
+    status: MenuItem,
+    warning: MenuItem,
+    notifications_off: MenuItem,
+    start: MenuItem,
+    stop: MenuItem,
+    warning_shown: bool,
+    notifications_off_shown: bool,
+}
+
+impl TrayMenu {
+    fn new(snapshot: &Snapshot) -> Self {
+        let menu = Menu::new();
+        let status = MenuItem::new("", false, None);
+        let start = MenuItem::with_id(ID_START, "開始", false, None);
+        let stop = MenuItem::with_id(ID_STOP, "停止", false, None);
+        let _ = menu.append_items(&[
+            &status,
+            &PredefinedMenuItem::separator(),
+            &start,
+            &stop,
+            &PredefinedMenuItem::separator(),
+            &MenuItem::with_id(ID_SETTINGS, "設定…", true, None),
+            &MenuItem::with_id(ID_LOG, "ログ…", true, None),
+            &PredefinedMenuItem::separator(),
+            &MenuItem::with_id(ID_QUIT, "終了", true, None),
+        ]);
+        let mut tray_menu = TrayMenu {
+            menu,
+            status,
+            warning: MenuItem::new("", false, None),
+            notifications_off: MenuItem::new("警告: 通知がオフになっています", false, None),
+            start,
+            stop,
+            warning_shown: false,
+            notifications_off_shown: false,
+        };
+        tray_menu.update(snapshot);
+        tray_menu
     }
-    if snapshot.notifications_off {
-        add(&MenuItem::new(
-            "警告: 通知がオフになっています",
-            false,
-            None,
-        ));
+
+    fn update(&mut self, snapshot: &Snapshot) {
+        self.status.set_text(format!("状態: {}", snapshot.status));
+        self.start.set_enabled(snapshot.can_start);
+        self.stop.set_enabled(snapshot.can_stop);
+
+        if let Some(warning) = &snapshot.warning {
+            self.warning.set_text(format!("警告: {warning}"));
+        }
+        let show_warning = snapshot.warning.is_some();
+        if show_warning != self.warning_shown {
+            if show_warning {
+                let _ = self.menu.insert(&self.warning, 1);
+            } else {
+                let _ = self.menu.remove(&self.warning);
+            }
+            self.warning_shown = show_warning;
+        }
+        if snapshot.notifications_off != self.notifications_off_shown {
+            if snapshot.notifications_off {
+                let position = 1 + usize::from(self.warning_shown);
+                let _ = self.menu.insert(&self.notifications_off, position);
+            } else {
+                let _ = self.menu.remove(&self.notifications_off);
+            }
+            self.notifications_off_shown = snapshot.notifications_off;
+        }
     }
-    add(&PredefinedMenuItem::separator());
-    add(&MenuItem::with_id(
-        ID_START,
-        "開始",
-        snapshot.can_start,
-        None,
-    ));
-    add(&MenuItem::with_id(ID_STOP, "停止", snapshot.can_stop, None));
-    add(&PredefinedMenuItem::separator());
-    add(&MenuItem::with_id(ID_SETTINGS, "設定…", true, None));
-    add(&MenuItem::with_id(ID_LOG, "ログ…", true, None));
-    add(&PredefinedMenuItem::separator());
-    add(&MenuItem::with_id(ID_QUIT, "終了", true, None));
-    menu
 }
 
 /// 画面での操作。ロックを短く保つため、描画のあとにまとめて実行する。
@@ -301,6 +341,7 @@ struct App {
     engine: SharedEngine,
     rx: Receiver<AppEvent>,
     tray: TrayIcon,
+    tray_menu: TrayMenu,
     snapshot: Snapshot,
     /// 破棄すると、スリープ・ロックの検知が止まる。
     _observer: SystemEventObserver,
@@ -388,8 +429,9 @@ impl App {
         })));
 
         let snapshot = Snapshot::of(&lock(&engine));
+        let tray_menu = TrayMenu::new(&snapshot);
         let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(build_menu(&snapshot)))
+            .with_menu(Box::new(tray_menu.menu.clone()))
             .with_icon_templated(load_icon(icon_for(snapshot.state)))
             .with_tooltip("macAlarm")
             .build()
@@ -409,6 +451,7 @@ impl App {
             engine,
             rx,
             tray,
+            tray_menu,
             snapshot,
             _observer: observer,
             quitting: false,
@@ -438,7 +481,7 @@ impl App {
                 .tray
                 .set_icon_templated(Some(load_icon(icon_for(snapshot.state))));
         }
-        self.tray.set_menu(Some(Box::new(build_menu(&snapshot))));
+        self.tray_menu.update(&snapshot);
         self.snapshot = snapshot;
     }
 
