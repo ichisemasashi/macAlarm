@@ -211,15 +211,15 @@ fn mt_2_01_ui_menu_items() {
 }
 
 /// MT-3-09（稼働中）: `t` = 60 秒で稼働させて、待機中の CPU とメモリを測る。
+/// 測定にメニューの操作は要らないため、起動時に自動で開始する（メニューの開始は MT-3-01 などで確かめる）。
 #[test]
 #[ignore]
-fn mt_3_09_ui_idle_resources_while_running() {
+fn mt_3_09_idle_resources_while_running() {
     let _g = serial();
-    let sb = Sandbox::new("idle-running");
+    let sb = Sandbox::new("idle-running").with_autostart();
     let audio = sb.copy_fixture("tone-1s.wav", "tone.wav");
     sb.save_settings(&settings(60, &audio, blackhole()));
     let app = sb.launch();
-    ui::click_menu(app.pid(), "開始").expect("開始を選べません");
     assert!(sb.wait_for_log("タイマーを開始しました", Duration::from_secs(5)));
     assert_idle_resources(app.pid(), "稼働中");
 }

@@ -119,10 +119,13 @@ fn find_device(choice: &DeviceChoice) -> Result<Device, PlayError> {
     let host = cpal::default_host();
     match choice {
         DeviceChoice::System => host.default_output_device().ok_or(PlayError::NoDevice),
+        // `output_devices()` は、全デバイスの対応形式を問い合わせるため重い（再生のたびに
+        // CPU を使う。TEST_SPEC MT-3-09）。名前だけで絞ってから、出力できるものを選ぶ。
         DeviceChoice::Named(name) => host
-            .output_devices()
+            .devices()
             .map_err(|e| PlayError::Other(e.to_string()))?
-            .find(|d| device_name(d).as_deref() == Some(name))
+            .filter(|d| device_name(d).as_deref() == Some(name))
+            .find(|d| d.default_output_config().is_ok())
             .ok_or_else(|| PlayError::Other(format!("出力デバイス「{name}」が見つかりません"))),
     }
 }

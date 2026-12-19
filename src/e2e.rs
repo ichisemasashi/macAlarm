@@ -14,6 +14,8 @@ pub const ENV_LOG_DIR: &str = "MACALARM_E2E_LOG_DIR";
 pub const ENV_NOTIFY_LOG: &str = "MACALARM_E2E_NOTIFY_LOG";
 pub const ENV_TODAY: &str = "MACALARM_E2E_TODAY";
 pub const ENV_LOCK_PATH: &str = "MACALARM_E2E_LOCK_PATH";
+/// `1` なら、起動したら、保存してある設定でタイマーを開始する（メニューの操作が要らない測定用）。
+pub const ENV_AUTOSTART: &str = "MACALARM_E2E_AUTOSTART";
 
 /// 環境変数で指定された、本番とは別の値。指定がない項目は `None`。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -23,6 +25,7 @@ pub struct Overrides {
     pub notify_log: Option<PathBuf>,
     pub today: Option<Date>,
     pub lock_path: Option<PathBuf>,
+    pub autostart: bool,
 }
 
 impl Overrides {
@@ -52,6 +55,7 @@ impl Overrides {
             notify_log: get(ENV_NOTIFY_LOG).map(PathBuf::from),
             today,
             lock_path: get(ENV_LOCK_PATH).map(PathBuf::from),
+            autostart: get(ENV_AUTOSTART).is_some_and(|v| v == "1"),
         }
     }
 }
@@ -152,7 +156,9 @@ mod tests {
             (ENV_NOTIFY_LOG, "/tmp/n.tsv"),
             (ENV_TODAY, "2030-01-31"),
             (ENV_LOCK_PATH, "/tmp/x.lock"),
+            (ENV_AUTOSTART, "1"),
         ]));
+        assert!(o.autostart);
         assert_eq!(o.defaults_suite.as_deref(), Some("suite.x"));
         assert_eq!(o.log_dir, Some(PathBuf::from("/tmp/logs")));
         assert_eq!(o.notify_log, Some(PathBuf::from("/tmp/n.tsv")));

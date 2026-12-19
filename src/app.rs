@@ -483,6 +483,12 @@ impl App {
                 e.set_launch_at_login(registered);
             }
             e.refresh_notification_status();
+            // e2e の測定用。保存してある設定で、メニューを操作せずに開始する。
+            if config.overrides.autostart
+                && let Err(e) = e.start()
+            {
+                eprintln!("自動開始できません: {e:?}");
+            }
         }
 
         // スリープ・ロックの検知。通知はメインスレッドの実行ループに届く。
@@ -1032,7 +1038,11 @@ impl eframe::App for App {
                 .send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
-        self.draw_settings(ui);
+        // 隠れている間も、状態が変わるたびに `ui()` は呼ばれる。そのたびに文字を整形すると、
+        // 待機中の CPU を使うため（TEST_SPEC MT-3-09）、見えているときだけ描く。
+        if self.settings_visible || self.frames == 1 {
+            self.draw_settings(ui);
+        }
         if self.log_open {
             let ctx = ui.ctx().clone();
             self.draw_log_window(&ctx);

@@ -4,7 +4,9 @@
 //! 開発中に動かしているアプリとは、保存先もロックファイルも共有しない。
 
 use macalarm::defaults_store::UserDefaultsStore;
-use macalarm::e2e::{ENV_DEFAULTS_SUITE, ENV_LOCK_PATH, ENV_LOG_DIR, ENV_NOTIFY_LOG, ENV_TODAY};
+use macalarm::e2e::{
+    ENV_AUTOSTART, ENV_DEFAULTS_SUITE, ENV_LOCK_PATH, ENV_LOG_DIR, ENV_NOTIFY_LOG, ENV_TODAY,
+};
 use macalarm::settings::{Settings, SettingsStore};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -36,6 +38,7 @@ pub struct Sandbox {
     pub dir: PathBuf,
     suite: String,
     today: Option<String>,
+    autostart: bool,
 }
 
 impl Sandbox {
@@ -53,12 +56,19 @@ impl Sandbox {
             dir,
             suite,
             today: None,
+            autostart: false,
         }
     }
 
     /// 今日の日付を差し替える（`YYYY-MM-DD`）。
     pub fn with_today(mut self, today: &str) -> Self {
         self.today = Some(today.to_string());
+        self
+    }
+
+    /// 起動したら、保存した設定でタイマーを開始する（メニューを操作しない）。
+    pub fn with_autostart(mut self) -> Self {
+        self.autostart = true;
         self
     }
 
@@ -93,6 +103,9 @@ impl Sandbox {
             .stderr(Stdio::null());
         if let Some(today) = &self.today {
             cmd.env(ENV_TODAY, today);
+        }
+        if self.autostart {
+            cmd.env(ENV_AUTOSTART, "1");
         }
         cmd
     }
