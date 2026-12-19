@@ -116,13 +116,17 @@ fn mt_3_09_idle_resources_while_stopped() {
     let _g = serial();
     let sb = Sandbox::new("idle-stopped");
     let app = sb.launch();
-    assert_idle_resources(app.pid(), "停止中");
+    assert_idle_resources(app.pid(), "停止中", &|| 0);
 }
 
 /// 10 秒ごとの区間の CPU 使用率（CPU 時間の増え方 ÷ 経過時間）と、物理フットプリントが、
 /// どれも基準未満であること（TEST_SPEC 7.2 MT-3-09）。山が出たときに原因を調べやすいよう、
 /// 1% 以上の時刻と、CPU の期間の平均、起動直後を含めたフットプリントの最大も表示する。
-fn assert_idle_resources(pid: u32, label: &str) {
+///
+/// 起動してから最初の再生を含む区間は、CPU の判定から外す（SPEC 3.6）。macOS が音声部品を
+/// 初めて読み込む処理（約 0.1 秒の CPU 時間）を含み、アプリの側では減らせないため。
+/// 外した区間は、値を表示する。`plays` は、これまでの再生の回数。
+fn assert_idle_resources(pid: u32, label: &str, plays: &dyn Fn() -> usize) {
     if cfg!(debug_assertions) {
         panic!(
             "MT-3-09 は、配布するものと同じ最適化のビルドで測ります。`cargo test --release` で実行してください"
@@ -138,6 +142,7 @@ fn assert_idle_resources(pid: u32, label: &str) {
     let mut max_cpu = 0.0_f64;
     let mut max_footprint = first.footprint_bytes;
     let mut footprints = vec![first.footprint_bytes];
+    let mut played = plays();
     loop {
         std::thread::sleep(Duration::from_secs(10).min(period));
         let Some(now) = usage(pid) else { break };
@@ -146,14 +151,23 @@ fn assert_idle_resources(pid: u32, label: &str) {
         // なることがある）。そのため、区間ごとの CPU 時間の増え方から、実際の使用率を求める。
         let window =
             (now.cpu_time - last.cpu_time).as_secs_f64() / (at - last_at).as_secs_f64() * 100.0;
-        if window >= 1.0 || now.cpu_percent >= 1.0 {
+        let first_playback = played == 0 && plays() > 0;
+        played = plays();
+        if window >= 1.0 || now.cpu_percent >= 1.0 || first_playback {
             println!(
-                "{label}: {:?} 時点の区間の CPU {window:.2}%（参考: ps の値 {}%）",
+                "{label}: {:?} 時点の区間の CPU {window:.2}%（参考: ps の値 {}%）{}",
                 begin.elapsed(),
-                now.cpu_percent
+                now.cpu_percent,
+                if first_playback {
+                    "。最初の再生を含むため、判定から外す"
+                } else {
+                    ""
+                }
             );
         }
-        max_cpu = max_cpu.max(window);
+        if !first_playback {
+            max_cpu = max_cpu.max(window);
+        }
         max_footprint = max_footprint.max(now.footprint_bytes);
         footprints.push(now.footprint_bytes);
         last = now;
@@ -221,7 +235,7 @@ fn mt_3_09_idle_resources_while_running() {
     sb.save_settings(&settings(60, &audio, blackhole()));
     let app = sb.launch();
     assert!(sb.wait_for_log("タイマーを開始しました", Duration::from_secs(5)));
-    assert_idle_resources(app.pid(), "稼働中");
+    assert_idle_resources(app.pid(), "稼働中", &|| sb.log_count("再生しました"));
 }
 
 /// MT-3-06: 稼働中に音声ファイルを消すと、次の発火で E1 になって止まる。
