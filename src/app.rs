@@ -7,15 +7,17 @@
 //! - 設定画面（ルートのウィンドウ）は、閉じても終了せず、隠すだけにする。終了はメニューだけ。
 
 use crate::audio_out::{CpalDevices, CpalPlayer};
+use crate::clock::WallClock;
 use crate::defaults_store::UserDefaultsStore;
 use crate::device::{self, DeviceChoice, DeviceList};
+use crate::e2e::{Overrides, RecordingNotifier, ShiftedWallClock};
 use crate::engine::{Deps, Engine, Problem, State};
 use crate::file_log::FileLogStore;
 use crate::interval::{Hms, IntervalError};
 use crate::log::{Entry, Level, LogStore};
 use crate::login_item;
 use crate::notify::{Notification, Notifier, NotifyError};
-use crate::settings::AudioFile;
+use crate::settings::{AudioFile, SettingsStore};
 use crate::single_instance::{InstanceLock, LockError, report_already_running};
 use crate::system_clock::{LocalClock, UptimeClock};
 use crate::system_events::{SystemEvent, SystemEventObserver};
@@ -44,25 +46,64 @@ const ID_QUIT: &str = "quit";
 
 /// タイマーを確かめる間隔。発火の精度（1 秒以内）に対して十分に短くする。
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
-/// デバイスの一覧と通知の権限を確かめ直す間隔。
+/// 通知の権限を確かめ直す間隔。設定画面を開いている間は、デバイスの一覧もこの間隔で取り直す。
 const SLOW_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// デバイスの増減を CoreAudio の通知で受け取れているときの、念のための取り直しの間隔。
+/// 一覧の取得は CPU を使うため（TEST_SPEC MT-3-09）、通知がない限り頻繁には行わない。
+const DEVICE_SAFETY_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 
-/// ファイルの置き場所。
-pub struct Paths {
+/// 保存先と時計・通知器の選び方。通常は本番の値で、`e2e` feature のビルドだけ
+/// 環境変数で差し替えられる（TEST_SPEC 4.1）。
+pub struct Config {
     pub log_dir: PathBuf,
     pub lock_path: PathBuf,
+    overrides: Overrides,
 }
 
-impl Paths {
-    /// `~/Library/Application Support/macAlarm/` の下。
-    pub fn standard() -> Self {
+impl Config {
+    /// 本番の保存先は `~/Library/Application Support/macAlarm/` の下。
+    pub fn load() -> Self {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default();
         let base = home.join("Library/Application Support/macAlarm");
-        Paths {
-            log_dir: base.join("logs"),
-            lock_path: base.join("macalarm.lock"),
+        let overrides = Overrides::from_env();
+        Config {
+            log_dir: overrides
+                .log_dir
+                .clone()
+                .unwrap_or_else(|| base.join("logs")),
+            lock_path: overrides
+                .lock_path
+                .clone()
+                .unwrap_or_else(|| base.join("macalarm.lock")),
+            overrides,
+        }
+    }
+
+    fn wall_clock(&self) -> Box<dyn WallClock> {
+        match self.overrides.today {
+            Some(today) => Box::new(ShiftedWallClock::new(LocalClock::new(), today)),
+            None => Box::new(LocalClock::new()),
+        }
+    }
+
+    fn settings_store(&self) -> Box<dyn SettingsStore> {
+        if let Some(suite) = &self.overrides.defaults_suite {
+            match UserDefaultsStore::with_suite(suite) {
+                Some(store) => return Box::new(store),
+                None => eprintln!("設定の保存先を作れません: {suite}"),
+            }
+        }
+        Box::new(UserDefaultsStore::standard())
+    }
+
+    /// `inner` は本物の通知器。`.app` の外で使えないときは `None`。
+    fn notifier(&self, inner: Option<Box<dyn Notifier>>) -> Box<dyn Notifier> {
+        match (&self.overrides.notify_log, inner) {
+            (Some(path), inner) => Box::new(RecordingNotifier::new(inner, path.clone())),
+            (None, Some(inner)) => inner,
+            (None, None) => Box::new(UnavailableNotifier),
         }
     }
 }
@@ -92,28 +133,24 @@ fn pump(duration: Duration) {
 }
 
 /// 2 つ目の起動の処理（SPEC 2.3）。E6 を通知して、ログに記録し、すぐに終わる。
-fn run_second_instance(paths: &Paths) -> i32 {
+fn run_second_instance(config: &Config) -> i32 {
     let Some(mtm) = MainThreadMarker::new() else {
         return 1;
     };
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let (clicks, _unused) = channel();
-    let wall = LocalClock::new();
-    let token = format!(
-        "{}-{}",
-        std::process::id(),
-        crate::clock::WallClock::now(&wall).compact_string()
-    );
-    let mut notifier: Box<dyn Notifier> = match SystemNotifier::new(clicks) {
-        Ok(n) => Box::new(n),
-        Err(_) => Box::new(UnavailableNotifier),
-    };
-    match FileLogStore::new(&paths.log_dir) {
-        Ok(mut log) => report_already_running(&mut *notifier, &mut log, &wall, &token),
+    let wall = config.wall_clock();
+    let token = format!("{}-{}", std::process::id(), wall.now().compact_string());
+    let inner = SystemNotifier::new(clicks)
+        .ok()
+        .map(|n| Box::new(n) as Box<dyn Notifier>);
+    let mut notifier = config.notifier(inner);
+    match FileLogStore::new(&config.log_dir) {
+        Ok(mut log) => report_already_running(&mut *notifier, &mut log, &*wall, &token),
         Err(_) => {
             let mut log = crate::log::MemoryLog::new();
-            report_already_running(&mut *notifier, &mut log, &wall, &token);
+            report_already_running(&mut *notifier, &mut log, &*wall, &token);
         }
     }
     // 通知は非同期で送られるため、終わるまで少し待つ。
@@ -124,10 +161,10 @@ fn run_second_instance(paths: &Paths) -> i32 {
 
 /// アプリを起動する。戻り値は、プロセスの終了コード。
 pub fn run() -> i32 {
-    let paths = Paths::standard();
-    let instance_lock = match InstanceLock::acquire(&paths.lock_path) {
+    let config = Config::load();
+    let instance_lock = match InstanceLock::acquire(&config.lock_path) {
         Ok(l) => l,
-        Err(LockError::AlreadyRunning) => return run_second_instance(&paths),
+        Err(LockError::AlreadyRunning) => return run_second_instance(&config),
         Err(LockError::Io(e)) => {
             eprintln!("ロックファイルを使えません: {e}");
             return 1;
@@ -149,7 +186,7 @@ pub fn run() -> i32 {
     let result = eframe::run_native(
         "macAlarm",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, paths, tx, rx)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, config, tx, rx)))),
     );
     drop(instance_lock);
     match result {
@@ -199,15 +236,46 @@ fn load_icon(png: &[u8]) -> Icon {
     Icon::from_rgba(img.into_raw(), w, h).expect("アイコン")
 }
 
+/// フォントのファイル（約 7.5 MB）を読み込むと、その分が物理フットプリントに加わる
+/// （SPEC 3.6）。ファイルを割り当てる（mmap）と、ページはファイルに戻せるため加わらない。
+/// フォントはアプリが終わるまで使うので、割り当てたままにする。
+fn map_font_file(path: &str) -> std::io::Result<&'static [u8]> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(path)?;
+    let len = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
+    if len == 0 {
+        return Err(std::io::Error::other("空のファイルです"));
+    }
+    // SAFETY: 読み取り専用で、ファイル全体を割り当てる。システムのフォントは書き換わらない。
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: 上で割り当てた `len` バイトの領域で、解放しない。
+    Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
+}
+
 fn install_japanese_font(ctx: &egui::Context) {
-    let Ok(bytes) = std::fs::read(JP_FONT) else {
-        eprintln!("日本語フォントを読み込めませんでした: {JP_FONT}");
-        return;
+    let bytes = match map_font_file(JP_FONT) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("日本語フォントを読み込めませんでした: {JP_FONT}（{e}）");
+            return;
+        }
     };
     let mut fonts = egui::FontDefinitions::default();
     fonts
         .font_data
-        .insert("jp".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        .insert("jp".into(), Arc::new(egui::FontData::from_static(bytes)));
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         fonts
             .families
@@ -369,7 +437,7 @@ struct App {
 impl App {
     fn new(
         cc: &eframe::CreationContext<'_>,
-        paths: Paths,
+        config: Config,
         tx: Sender<AppEvent>,
         rx: Receiver<AppEvent>,
     ) -> Self {
@@ -377,18 +445,19 @@ impl App {
 
         // 通知（`.app` として起動していないと使えない）。
         let (click_tx, click_rx) = channel::<String>();
-        let notifier: Box<dyn Notifier> = match SystemNotifier::new(click_tx) {
+        let inner: Option<Box<dyn Notifier>> = match SystemNotifier::new(click_tx) {
             Ok(n) => {
                 n.request_authorization();
-                Box::new(n)
+                Some(Box::new(n))
             }
             Err(e) => {
                 eprintln!("{}", e.0);
-                Box::new(UnavailableNotifier)
+                None
             }
         };
+        let notifier = config.notifier(inner);
 
-        let log: Box<dyn LogStore> = match FileLogStore::new(&paths.log_dir) {
+        let log: Box<dyn LogStore> = match FileLogStore::new(&config.log_dir) {
             Ok(l) => Box::new(l),
             Err(e) => {
                 eprintln!("ログの保存先を作れません: {e}");
@@ -397,11 +466,11 @@ impl App {
         };
         let engine = Engine::new(Deps {
             clock: Box::new(UptimeClock::new()),
-            wall: Box::new(LocalClock::new()),
+            wall: config.wall_clock(),
             player: Box::new(CpalPlayer::new()),
             devices: Box::new(CpalDevices),
             notifier,
-            store: Box::new(UserDefaultsStore::standard()),
+            store: config.settings_store(),
             log,
         });
         let engine: SharedEngine = Arc::new(Mutex::new(engine));
@@ -414,6 +483,12 @@ impl App {
                 e.set_launch_at_login(registered);
             }
             e.refresh_notification_status();
+            // e2e の測定用。保存してある設定で、メニューを操作せずに開始する。
+            if config.overrides.autostart
+                && let Err(e) = e.start()
+            {
+                eprintln!("自動開始できません: {e:?}");
+            }
         }
 
         // スリープ・ロックの検知。通知はメインスレッドの実行ループに届く。
@@ -446,7 +521,7 @@ impl App {
             snapshot.clone(),
         );
 
-        let log_store = FileLogStore::new(&paths.log_dir).ok();
+        let log_store = FileLogStore::new(&config.log_dir).ok();
         App {
             engine,
             rx,
@@ -869,6 +944,9 @@ fn spawn_ticker(
         .spawn(move || {
             let mut devices = CpalDevices.list();
             let mut last_slow = Instant::now();
+            let mut last_devices = Instant::now();
+            // 通知を登録できなければ、これまでどおり `SLOW_CHECK_INTERVAL` ごとに取り直す。
+            let watcher = crate::device_watch::DeviceWatcher::start();
             let mut last = initial;
             loop {
                 std::thread::sleep(TICK_INTERVAL);
@@ -899,13 +977,23 @@ fn spawn_ticker(
                         }
                     }
                     e.tick();
-                    if last_slow.elapsed() >= SLOW_CHECK_INTERVAL {
-                        last_slow = Instant::now();
+                    let devices_due = match &watcher {
+                        Some(w) => {
+                            w.take_changed()
+                                || last_devices.elapsed() >= DEVICE_SAFETY_RECHECK_INTERVAL
+                        }
+                        None => last_devices.elapsed() >= SLOW_CHECK_INTERVAL,
+                    };
+                    if devices_due {
+                        last_devices = Instant::now();
                         let now = CpalDevices.list();
                         if now != devices {
                             devices = now;
                             e.on_devices_changed();
                         }
+                    }
+                    if last_slow.elapsed() >= SLOW_CHECK_INTERVAL {
+                        last_slow = Instant::now();
                         e.refresh_notification_status();
                     }
                     Snapshot::of(&e)
@@ -950,7 +1038,11 @@ impl eframe::App for App {
                 .send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
-        self.draw_settings(ui);
+        // 隠れている間も、状態が変わるたびに `ui()` は呼ばれる。そのたびに文字を整形すると、
+        // 待機中の CPU を使うため（TEST_SPEC MT-3-09）、見えているときだけ描く。
+        if self.settings_visible || self.frames == 1 {
+            self.draw_settings(ui);
+        }
         if self.log_open {
             let ctx = ui.ctx().clone();
             self.draw_log_window(&ctx);

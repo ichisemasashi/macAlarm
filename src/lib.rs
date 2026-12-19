@@ -15,6 +15,9 @@ pub mod decode;
 #[cfg(target_os = "macos")]
 pub mod defaults_store;
 pub mod device;
+#[cfg(target_os = "macos")]
+pub mod device_watch;
+pub mod e2e;
 pub mod engine;
 pub mod file_log;
 pub mod interval;

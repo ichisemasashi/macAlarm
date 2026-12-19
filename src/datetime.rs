@@ -52,6 +52,18 @@ impl Date {
     pub fn add_days(self, days: i64) -> Self {
         Date::from_days(self.to_days() + days)
     }
+
+    /// `YYYY-MM-DD` を読む。形が違う、または月・日が範囲外なら `None`。
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split('-');
+        let year: i32 = parts.next()?.parse().ok()?;
+        let month: u8 = parts.next()?.parse().ok()?;
+        let day: u8 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
+        Some(Date::new(year, month, day))
+    }
 }
 
 impl fmt::Display for Date {
