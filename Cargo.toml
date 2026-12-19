@@ -23,6 +23,15 @@ rfd = "0.18.0"
 tray-icon = "0.28"
 winit = { version = "0.30", default-features = false }
 
+[features]
+# 自動のシステムテスト用の切り替え（環境変数で保存先などを変える。TEST_SPEC 4.1）。配布するビルドには含めない。
+e2e = []
+
+[[test]]
+name = "e2e"
+path = "tests/e2e/main.rs"
+required-features = ["e2e"]
+
 # 分散通知はメインスレッドの実行ループに届くため、メインスレッドで動かす専用のテストにする。
 [[test]]
 name = "system_events"

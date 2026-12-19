@@ -1,0 +1,286 @@
+//! 自動のシステムテスト（TEST_SPEC 7 章）。実際のアプリを起動して確かめる。
+//!
+//! ```text
+//! cargo test --features e2e --test e2e -- --ignored
+//! ```
+//!
+//! - メニューを操作するテスト（名前に `ui` を含む）は、ターミナルに「アクセシビリティ」の権限が要る。
+//! - 録音するテスト（名前に `rec` を含む）は、「マイク」の権限と BlackHole 2ch が要る。
+//! - 資源の測定（MT-3-09）は、既定で 10 分ずつ測る。`MACALARM_TEST_MEASURE_SECS` で短くできる。
+
+mod harness;
+mod record;
+mod ui;
+
+use harness::{Sandbox, cpu_and_rss, serial, wait_exit, wait_until};
+use macalarm::device::DeviceChoice;
+use macalarm::settings::{AudioFile, Settings};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn settings(interval_secs: u64, audio: &std::path::Path, device: DeviceChoice) -> Settings {
+    Settings {
+        interval_secs: Some(interval_secs),
+        audio: Some(AudioFile::new(audio)),
+        device,
+        ..Settings::default()
+    }
+}
+
+fn blackhole() -> DeviceChoice {
+    DeviceChoice::Named(record::BLACKHOLE.to_string())
+}
+
+fn measure_secs() -> u64 {
+    std::env::var("MACALARM_TEST_MEASURE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600)
+}
+
+// ---- 操作なしで確かめられるもの ----
+
+/// MT-2-08（と IT-2-01）: 2 つ目は E6 を通知して、0 以外の終了コードで終わる。1 つ目は動き続ける。
+#[test]
+#[ignore]
+fn mt_2_08_second_instance_exits_with_e6() {
+    let _g = serial();
+    let sb = Sandbox::new("second");
+    let mut first = sb.launch();
+
+    let started = Instant::now();
+    let mut second = sb.command().spawn().unwrap();
+    let status =
+        wait_exit(&mut second, Duration::from_secs(5)).expect("2 つ目が 5 秒以内に終わらない");
+    assert!(!status.success(), "2 つ目の終了コード: {status}");
+    println!("2 つ目は {:?} で終了（{status}）", started.elapsed());
+
+    assert!(first.is_alive(), "1 つ目は動き続ける");
+    assert_eq!(sb.log_count("E6:"), 1, "ログに E6 が 1 回");
+    let e6: Vec<_> = sb
+        .notifications()
+        .into_iter()
+        .filter(|n| n.identifier.starts_with("macalarm.e6."))
+        .collect();
+    assert_eq!(e6.len(), 1, "E6 の通知が 1 回");
+    assert_eq!(e6[0].title, "すでに起動しています");
+}
+
+/// MT-9-03: 今日の日付を差し替えて起動し、今日を含めて 30 日分だけが残ることを確かめる。
+#[test]
+#[ignore]
+fn mt_9_03_old_logs_are_removed_at_startup() {
+    let _g = serial();
+    let sb = Sandbox::new("retention").with_today("2030-01-31");
+    for name in [
+        "2029-12-01.log",
+        "2030-01-01.log",
+        "2030-01-02.log",
+        "2030-01-30.log",
+    ] {
+        std::fs::write(sb.log_dir().join(name), "00:00:00\tinfo\t古いログ\n").unwrap();
+    }
+    let _app = sb.launch();
+    assert_eq!(
+        sb.log_files(),
+        vec!["2030-01-02.log", "2030-01-30.log", "2030-01-31.log"],
+        "2030-01-02 が 30 日目。それより前は消える。起動の記録は差し替えた今日に入る"
+    );
+}
+
+/// MT-2-06: Dock と ⌘+Tab に出ない種類（UIElement）で動く。
+#[test]
+#[ignore]
+fn mt_2_06_runs_as_a_ui_element() {
+    let _g = serial();
+    let sb = Sandbox::new("uielement");
+    let app = sb.launch();
+    let mut info = String::new();
+    let found = wait_until(Duration::from_secs(5), || {
+        let out = Command::new("lsappinfo")
+            .args(["info", &app.pid().to_string()])
+            .output()
+            .unwrap();
+        info = String::from_utf8_lossy(&out.stdout).into_owned();
+        info.contains("type=\"")
+    });
+    assert!(found, "lsappinfo に出ない: {info}");
+    assert!(info.contains("type=\"UIElement\""), "種類: {info}");
+}
+
+/// MT-3-09（停止中）: 画面を閉じて待機しているときの CPU とメモリ。
+#[test]
+#[ignore]
+fn mt_3_09_idle_resources_while_stopped() {
+    let _g = serial();
+    let sb = Sandbox::new("idle-stopped");
+    let app = sb.launch();
+    assert_idle_resources(app.pid(), "停止中");
+}
+
+fn assert_idle_resources(pid: u32, label: &str) {
+    // 起動直後の負荷を避けて、少し待ってから測る。
+    std::thread::sleep(Duration::from_secs(5));
+    let secs = measure_secs();
+    let mut samples = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(s) = cpu_and_rss(pid) {
+            samples.push(s);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(10).min(Duration::from_secs(secs.max(1))));
+    }
+    assert!(!samples.is_empty(), "測れませんでした");
+    let max_cpu = samples.iter().map(|s| s.0).fold(0.0, f64::max);
+    let max_rss_mb = samples.iter().map(|s| s.1).max().unwrap() as f64 / 1024.0;
+    println!(
+        "{label}: {} 回測定、CPU 最大 {max_cpu}%、メモリ最大 {max_rss_mb:.1} MB",
+        samples.len()
+    );
+    assert!(max_cpu < 1.0, "{label} の CPU: {max_cpu}%");
+    assert!(max_rss_mb < 100.0, "{label} のメモリ: {max_rss_mb} MB");
+}
+
+// ---- メニューの操作が要るもの（アクセシビリティの権限） ----
+
+/// MT-2-01: メニューの項目。「今すぐ再生」はない。
+#[test]
+#[ignore]
+fn mt_2_01_ui_menu_items() {
+    let _g = serial();
+    let sb = Sandbox::new("menu");
+    let app = sb.launch();
+    let items = ui::menu_items(app.pid()).expect("メニューを読めません（アクセシビリティの権限）");
+    println!("メニュー: {items:?}");
+    assert!(
+        items[0].starts_with("状態: 停止中"),
+        "先頭は状態: {items:?}"
+    );
+    for name in ["開始", "停止", "設定…", "ログ…", "終了"] {
+        assert!(items.iter().any(|i| i == name), "{name} がない: {items:?}");
+    }
+    assert!(
+        !items.iter().any(|i| i.contains("今すぐ")),
+        "今すぐ再生はない"
+    );
+}
+
+/// MT-3-09（稼働中）: `t` = 60 秒で稼働させて、待機中の CPU とメモリを測る。
+#[test]
+#[ignore]
+fn mt_3_09_ui_idle_resources_while_running() {
+    let _g = serial();
+    let sb = Sandbox::new("idle-running");
+    let audio = sb.copy_fixture("tone-1s.wav", "tone.wav");
+    sb.save_settings(&settings(60, &audio, blackhole()));
+    let app = sb.launch();
+    ui::click_menu(app.pid(), "開始").expect("開始を選べません");
+    assert!(sb.wait_for_log("タイマーを開始しました", Duration::from_secs(5)));
+    assert_idle_resources(app.pid(), "稼働中");
+}
+
+/// MT-3-06: 稼働中に音声ファイルを消すと、次の発火で E1 になって止まる。
+#[test]
+#[ignore]
+fn mt_3_06_ui_deleted_file_is_e1() {
+    let _g = serial();
+    let sb = Sandbox::new("deleted");
+    let audio = sb.copy_fixture("tone-1s.wav", "tone.wav");
+    sb.save_settings(&settings(3, &audio, blackhole()));
+    let app = sb.launch();
+    ui::click_menu(app.pid(), "開始").expect("開始を選べません");
+    assert!(
+        sb.wait_for_log("再生しました", Duration::from_secs(6)),
+        "1 回目が鳴らない"
+    );
+    std::fs::remove_file(&audio).unwrap();
+    assert!(
+        sb.wait_for_log("E1:", Duration::from_secs(6)),
+        "E1 にならない"
+    );
+    let e1 = sb
+        .notifications()
+        .into_iter()
+        .filter(|n| n.identifier.starts_with("macalarm.e1."))
+        .count();
+    assert_eq!(e1, 1, "E1 の通知が 1 回");
+    let plays = sb.log_count("再生しました");
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(
+        sb.log_count("再生しました"),
+        plays,
+        "止まったあとは鳴らない"
+    );
+}
+
+/// MT-3-05: 稼働中に、音声ファイルを `t` より長い音声で上書きすると、重なって E3 で止まる。
+#[test]
+#[ignore]
+fn mt_3_05_ui_replaced_file_overlaps_with_e3() {
+    let _g = serial();
+    let sb = Sandbox::new("replaced");
+    let audio = sb.copy_fixture("tone-1s.wav", "tone.wav");
+    sb.save_settings(&settings(3, &audio, blackhole()));
+    let app = sb.launch();
+    ui::click_menu(app.pid(), "開始").expect("開始を選べません");
+    assert!(
+        sb.wait_for_log("再生しました", Duration::from_secs(6)),
+        "1 回目が鳴らない"
+    );
+    std::fs::copy(harness::fixture("tone-long.wav"), &audio).unwrap();
+    assert!(
+        sb.wait_for_log("E3:", Duration::from_secs(10)),
+        "E3 にならない"
+    );
+    let e3: Vec<_> = sb
+        .notifications()
+        .into_iter()
+        .filter(|n| n.identifier.starts_with("macalarm.e3."))
+        .collect();
+    assert_eq!(e3.len(), 1, "E3 の通知が 1 回");
+    assert!(
+        e3[0].body.contains("間隔 3 秒 ／ 音声 10.0 秒"),
+        "E3 の本文: {}",
+        e3[0].body
+    );
+}
+
+// ---- 録音が要るもの（マイクの権限と BlackHole） ----
+
+/// MT-3-01: `t` = 5 秒で、鳴り始めが予定から 1 秒以内に収まる。
+#[test]
+#[ignore]
+fn mt_3_01_ui_rec_fires_on_schedule() {
+    let _g = serial();
+    let sb = Sandbox::new("schedule");
+    let audio = sb.copy_fixture("tone-1s.wav", "tone.wav");
+    sb.save_settings(&settings(5, &audio, blackhole()));
+    let app = sb.launch();
+    let recorder = record::Recorder::start().expect("BlackHole から録音できません");
+
+    ui::click_menu(app.pid(), "開始").expect("開始を選べません");
+    let clicked = recorder.started().elapsed();
+    std::thread::sleep(Duration::from_millis(5_000 * 4 + 1_500));
+    let onsets = recorder.onsets();
+    println!("開始の操作: {clicked:?}、鳴り始め: {onsets:?}");
+    assert!(
+        recorder.peak() > 0.01,
+        "無音でした（マイクの権限を確認してください）"
+    );
+    assert!(onsets.len() >= 4, "4 回以上鳴るはず: {onsets:?}");
+
+    // 予定は、開始の時刻から 5 秒ごと。メニューの操作の遅れを含めて、1 回目で起点を合わせる。
+    let origin = onsets[0].as_secs_f64() - 5.0;
+    assert!(
+        (origin - clicked.as_secs_f64()).abs() < 1.5,
+        "1 回目は開始の約 5 秒後: 起点 {origin}、操作 {clicked:?}"
+    );
+    for (k, at) in onsets.iter().enumerate() {
+        let expected = origin + 5.0 * (k + 1) as f64;
+        let drift = at.as_secs_f64() - expected;
+        assert!(drift.abs() < 1.0, "{} 回目のずれ {drift:.3} 秒", k + 1);
+    }
+}

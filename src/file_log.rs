@@ -80,15 +80,7 @@ fn parse_time(text: &str) -> Option<u32> {
 }
 
 fn parse_file_name(name: &str) -> Option<Date> {
-    let stem = name.strip_suffix(".log")?;
-    let mut parts = stem.split('-');
-    let year: i32 = parts.next()?.parse().ok()?;
-    let month: u8 = parts.next()?.parse().ok()?;
-    let day: u8 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    Some(Date::new(year, month, day))
+    Date::parse(name.strip_suffix(".log")?)
 }
 
 impl FileLogStore {
