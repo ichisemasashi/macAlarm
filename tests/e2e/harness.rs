@@ -212,27 +212,48 @@ pub fn wait_exit(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
     }
 }
 
-/// `ps` で読んだ、ある時点の資源の使用量。
+/// ある時点の資源の使用量。
 #[derive(Clone, Copy, Debug)]
 pub struct Usage {
     /// `ps` の CPU 使用率（%）。直近の数秒の平均。
     pub cpu_percent: f64,
     /// 起動してからの CPU 時間の合計。
     pub cpu_time: Duration,
-    pub rss_kb: u64,
+    /// 物理フットプリント（アクティビティモニタの「メモリ」と同じ値）。
+    pub footprint_bytes: u64,
+    /// 起動してからの、物理フットプリントの最大。
+    pub lifetime_max_footprint_bytes: u64,
 }
 
 pub fn usage(pid: u32) -> Option<Usage> {
     let out = Command::new("ps")
-        .args(["-o", "%cpu=,time=,rss=", "-p", &pid.to_string()])
+        .args(["-o", "%cpu=,time=", "-p", &pid.to_string()])
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut parts = text.split_whitespace();
+    let cpu_percent = parts.next()?.parse().ok()?;
+    let cpu_time = parse_cpu_time(parts.next()?)?;
+
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    // SAFETY: `info` は `RUSAGE_INFO_V4` の大きさの領域で、成功したときだけ読む。
+    let status = unsafe {
+        libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V4,
+            info.as_mut_ptr().cast(),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    // SAFETY: 成功したので、書き込まれている。
+    let info = unsafe { info.assume_init() };
     Some(Usage {
-        cpu_percent: parts.next()?.parse().ok()?,
-        cpu_time: parse_cpu_time(parts.next()?)?,
-        rss_kb: parts.next()?.parse().ok()?,
+        cpu_percent,
+        cpu_time,
+        footprint_bytes: info.ri_phys_footprint,
+        lifetime_max_footprint_bytes: info.ri_lifetime_max_phys_footprint,
     })
 }
 

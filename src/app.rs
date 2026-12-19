@@ -236,15 +236,46 @@ fn load_icon(png: &[u8]) -> Icon {
     Icon::from_rgba(img.into_raw(), w, h).expect("アイコン")
 }
 
+/// フォントのファイル（約 7.5 MB）を読み込むと、その分が物理フットプリントに加わる
+/// （SPEC 3.6）。ファイルを割り当てる（mmap）と、ページはファイルに戻せるため加わらない。
+/// フォントはアプリが終わるまで使うので、割り当てたままにする。
+fn map_font_file(path: &str) -> std::io::Result<&'static [u8]> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(path)?;
+    let len = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
+    if len == 0 {
+        return Err(std::io::Error::other("空のファイルです"));
+    }
+    // SAFETY: 読み取り専用で、ファイル全体を割り当てる。システムのフォントは書き換わらない。
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: 上で割り当てた `len` バイトの領域で、解放しない。
+    Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
+}
+
 fn install_japanese_font(ctx: &egui::Context) {
-    let Ok(bytes) = std::fs::read(JP_FONT) else {
-        eprintln!("日本語フォントを読み込めませんでした: {JP_FONT}");
-        return;
+    let bytes = match map_font_file(JP_FONT) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("日本語フォントを読み込めませんでした: {JP_FONT}（{e}）");
+            return;
+        }
     };
     let mut fonts = egui::FontDefinitions::default();
     fonts
         .font_data
-        .insert("jp".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        .insert("jp".into(), Arc::new(egui::FontData::from_static(bytes)));
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         fonts
             .families

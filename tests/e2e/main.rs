@@ -6,7 +6,8 @@
 //!
 //! - メニューを操作するテスト（名前に `ui` を含む）は、ターミナルに「アクセシビリティ」の権限が要る。
 //! - 録音するテスト（名前に `rec` を含む）は、「マイク」の権限と BlackHole 2ch が要る。
-//! - 資源の測定（MT-3-09）は、既定で 10 分ずつ測る。`MACALARM_TEST_MEASURE_SECS` で短くできる。
+//! - 資源の測定（MT-3-09）は、`--release` を付けて実行する。既定で 10 分ずつ測る。
+//!   `MACALARM_TEST_MEASURE_SECS` で短くできる。
 
 mod harness;
 mod record;
@@ -118,9 +119,15 @@ fn mt_3_09_idle_resources_while_stopped() {
     assert_idle_resources(app.pid(), "停止中");
 }
 
-/// 10 秒ごとに測った CPU 使用率（`ps` の値）が、どれも 1% 未満であること（TEST_SPEC 7.2 MT-3-09）。
-/// 山が出たときに原因を調べやすいよう、1% 以上の時刻と、期間の平均も表示する。
+/// 10 秒ごとに測った CPU 使用率（`ps` の値）と物理フットプリントが、どれも基準未満であること
+/// （TEST_SPEC 7.2 MT-3-09）。山が出たときに原因を調べやすいよう、1% 以上の時刻と、
+/// CPU の期間の平均、起動直後を含めたフットプリントの最大も表示する。
 fn assert_idle_resources(pid: u32, label: &str) {
+    if cfg!(debug_assertions) {
+        panic!(
+            "MT-3-09 は、配布するものと同じ最適化のビルドで測ります。`cargo test --release` で実行してください"
+        );
+    }
     // 起動直後の負荷を避けて、少し待ってから測る。
     std::thread::sleep(Duration::from_secs(5));
     let period = Duration::from_secs(measure_secs());
@@ -128,7 +135,7 @@ fn assert_idle_resources(pid: u32, label: &str) {
     let first = usage(pid).expect("測れませんでした");
     let mut last = first;
     let mut max_cpu = 0.0_f64;
-    let mut max_rss_kb = first.rss_kb;
+    let mut max_footprint = first.footprint_bytes;
     loop {
         std::thread::sleep(Duration::from_secs(10).min(period));
         let Some(now) = usage(pid) else { break };
@@ -140,20 +147,26 @@ fn assert_idle_resources(pid: u32, label: &str) {
             );
         }
         max_cpu = max_cpu.max(now.cpu_percent);
-        max_rss_kb = max_rss_kb.max(now.rss_kb);
+        max_footprint = max_footprint.max(now.footprint_bytes);
         last = now;
         if begin.elapsed() >= period {
             break;
         }
     }
+    let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
     let elapsed = begin.elapsed().as_secs_f64();
     let average = (last.cpu_time - first.cpu_time).as_secs_f64() / elapsed * 100.0;
-    let rss_mb = max_rss_kb as f64 / 1024.0;
     println!(
-        "{label}: {elapsed:.0} 秒、CPU 最大 {max_cpu}%（平均 {average:.2}%）、メモリ最大 {rss_mb:.1} MB"
+        "{label}: {elapsed:.0} 秒、CPU 最大 {max_cpu}%（平均 {average:.2}%）、メモリ最大 {:.1} MB（起動直後を含む最大 {:.1} MB）",
+        mb(max_footprint),
+        mb(last.lifetime_max_footprint_bytes)
     );
     assert!(max_cpu < 1.0, "{label} の CPU: {max_cpu}%");
-    assert!(rss_mb < 100.0, "{label} のメモリ: {rss_mb:.1} MB");
+    assert!(
+        mb(max_footprint) < 100.0,
+        "{label} のメモリ: {:.1} MB",
+        mb(max_footprint)
+    );
 }
 
 // ---- メニューの操作が要るもの（アクセシビリティの権限） ----
