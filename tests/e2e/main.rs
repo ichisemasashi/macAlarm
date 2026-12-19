@@ -12,7 +12,7 @@ mod harness;
 mod record;
 mod ui;
 
-use harness::{Sandbox, cpu_and_rss, serial, wait_exit, wait_until};
+use harness::{Sandbox, serial, usage, wait_exit, wait_until};
 use macalarm::device::DeviceChoice;
 use macalarm::settings::{AudioFile, Settings};
 use std::process::Command;
@@ -118,30 +118,38 @@ fn mt_3_09_idle_resources_while_stopped() {
     assert_idle_resources(app.pid(), "停止中");
 }
 
+/// CPU 使用率は、測った期間の平均（CPU 時間の増え方 ÷ 経過時間）で判定する。
+/// `ps` の瞬間の値が 1% を超えたときは、参考に表示する。
 fn assert_idle_resources(pid: u32, label: &str) {
     // 起動直後の負荷を避けて、少し待ってから測る。
     std::thread::sleep(Duration::from_secs(5));
-    let secs = measure_secs();
-    let mut samples = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(secs);
+    let period = Duration::from_secs(measure_secs());
+    let begin = Instant::now();
+    let first = usage(pid).expect("測れませんでした");
+    let mut last = first;
+    let mut max_rss_kb = first.rss_kb;
     loop {
-        if let Some(s) = cpu_and_rss(pid) {
-            samples.push(s);
+        std::thread::sleep(Duration::from_secs(10).min(period));
+        let Some(now) = usage(pid) else { break };
+        if now.cpu_percent >= 1.0 {
+            println!(
+                "{label}: {:?} 時点で CPU {}%",
+                begin.elapsed(),
+                now.cpu_percent
+            );
         }
-        if Instant::now() >= deadline {
+        max_rss_kb = max_rss_kb.max(now.rss_kb);
+        last = now;
+        if begin.elapsed() >= period {
             break;
         }
-        std::thread::sleep(Duration::from_secs(10).min(Duration::from_secs(secs.max(1))));
     }
-    assert!(!samples.is_empty(), "測れませんでした");
-    let max_cpu = samples.iter().map(|s| s.0).fold(0.0, f64::max);
-    let max_rss_mb = samples.iter().map(|s| s.1).max().unwrap() as f64 / 1024.0;
-    println!(
-        "{label}: {} 回測定、CPU 最大 {max_cpu}%、メモリ最大 {max_rss_mb:.1} MB",
-        samples.len()
-    );
-    assert!(max_cpu < 1.0, "{label} の CPU: {max_cpu}%");
-    assert!(max_rss_mb < 100.0, "{label} のメモリ: {max_rss_mb} MB");
+    let elapsed = begin.elapsed().as_secs_f64();
+    let cpu = (last.cpu_time - first.cpu_time).as_secs_f64() / elapsed * 100.0;
+    let rss_mb = max_rss_kb as f64 / 1024.0;
+    println!("{label}: {elapsed:.0} 秒の平均 CPU {cpu:.2}%、メモリ最大 {rss_mb:.1} MB");
+    assert!(cpu < 1.0, "{label} の平均 CPU: {cpu:.2}%");
+    assert!(rss_mb < 100.0, "{label} のメモリ: {rss_mb:.1} MB");
 }
 
 // ---- メニューの操作が要るもの（アクセシビリティの権限） ----

@@ -212,13 +212,35 @@ pub fn wait_exit(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
     }
 }
 
-/// `ps` で、CPU 使用率（%）と常駐メモリ（KB）を読む。
-pub fn cpu_and_rss(pid: u32) -> Option<(f64, u64)> {
+/// `ps` で読んだ、ある時点の資源の使用量。
+#[derive(Clone, Copy, Debug)]
+pub struct Usage {
+    /// `ps` の CPU 使用率（%）。直近の数秒の平均。
+    pub cpu_percent: f64,
+    /// 起動してからの CPU 時間の合計。
+    pub cpu_time: Duration,
+    pub rss_kb: u64,
+}
+
+pub fn usage(pid: u32) -> Option<Usage> {
     let out = Command::new("ps")
-        .args(["-o", "%cpu=,rss=", "-p", &pid.to_string()])
+        .args(["-o", "%cpu=,time=,rss=", "-p", &pid.to_string()])
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut parts = text.split_whitespace();
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+    Some(Usage {
+        cpu_percent: parts.next()?.parse().ok()?,
+        cpu_time: parse_cpu_time(parts.next()?)?,
+        rss_kb: parts.next()?.parse().ok()?,
+    })
+}
+
+/// `ps` の `time`（`M:SS.ss` か `H:MM:SS.ss`）を読む。
+fn parse_cpu_time(text: &str) -> Option<Duration> {
+    let mut secs = 0.0;
+    for part in text.split(':') {
+        secs = secs * 60.0 + part.parse::<f64>().ok()?;
+    }
+    Some(Duration::from_secs_f64(secs))
 }
