@@ -1,0 +1,29 @@
+[package]
+name = "macalarm"
+version = "0.1.0"
+edition = "2024"
+description = "メニューバーに常駐し、一定の間隔で音声を再生する macOS アプリ"
+# 試作（spikes/）は、このパッケージとは別に管理する。
+[dependencies]
+cpal = "0.18.2"
+libc = "0.2.191"
+# 対応形式（SPEC 1.2）だけを有効にする。既定の機能には ogg・mkv・vorbis が含まれ、対応外の形式まで読めてしまう。
+symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "wav", "aiff", "isomp4", "mp3", "flac", "aac", "alac", "pcm", "id3v1", "id3v2"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+objc2 = "0.6.5"
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-service-management = "0.3.2"
+objc2-user-notifications = "0.3.2"
+rfd = "0.18.0"
+tray-icon = "0.28"
+winit = { version = "0.30", default-features = false }
+
+# 分散通知はメインスレッドの実行ループに届くため、メインスレッドで動かす専用のテストにする。
+[[test]]
+name = "system_events"
+harness = false
