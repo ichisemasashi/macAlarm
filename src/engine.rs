@@ -154,6 +154,11 @@ impl Engine {
         self.notifications_off
     }
 
+    /// 画面がロックされていると、エンジンが認識しているか。
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
     /// 通知の権限の状態を確かめ直す。拒否されていれば、メニューに警告を出す（SPEC 7.1）。
     /// 許可に戻っていれば、警告を消す。拒否に変わったときだけ、ログに記録する。
     pub fn refresh_notification_status(&mut self) {

@@ -884,8 +884,18 @@ fn spawn_ticker(
                         match event {
                             SystemEvent::Sleep => e.on_sleep(),
                             SystemEvent::Wake => e.on_wake(),
-                            SystemEvent::Lock => e.on_lock(),
-                            SystemEvent::Unlock => e.on_unlock(),
+                            // 画面ロックの通知は、順序が入れ替わったり届かなかったりするため使わない。
+                            // 下で、システムの現在の状態を問い合わせて判断する。
+                            SystemEvent::Lock | SystemEvent::Unlock => {}
+                        }
+                    }
+                    if let Some(locked) = crate::screen_lock::is_locked()
+                        && locked != e.is_locked()
+                    {
+                        if locked {
+                            e.on_lock();
+                        } else {
+                            e.on_unlock();
                         }
                     }
                     e.tick();

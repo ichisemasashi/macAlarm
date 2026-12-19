@@ -22,6 +22,8 @@ pub mod log;
 #[cfg(target_os = "macos")]
 pub mod login_item;
 pub mod notify;
+#[cfg(target_os = "macos")]
+pub mod screen_lock;
 pub mod settings;
 pub mod single_instance;
 #[cfg(target_os = "macos")]

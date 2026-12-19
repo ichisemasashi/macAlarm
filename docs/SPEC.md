@@ -290,7 +290,7 @@ E3 の `{t}` は整数の秒、`{再生時間}` は秒を小数 1 桁（切り�
 | 音声再生・デバイス | `rodio` / `cpal`（出力デバイスの列挙と指定） |
 | デコード | `symphonia`（wav / aiff / mp3 / flac / m4a。m4a は AAC・ALAC） |
 | 通知 | `UserNotifications`（`objc2` 系） |
-| スリープ・ロック検知 | `NSWorkspace` の通知（スリープ／復帰）、画面ロックの通知 |
+| スリープ・ロック検知 | スリープ／復帰は `NSWorkspace` の通知。画面ロックは、通知（分散通知）が順序の入れ替わりや欠落を起こすことが実機で分かったため、システムの現在の状態（`CGSessionCopyCurrentDictionary` の `CGSSessionScreenIsLocked`）を 250 ミリ秒ごとに問い合わせて判断する |
 | 設定保存 | `UserDefaults`（`objc2` 系） |
 | ログ保存 | アプリ管理領域へのファイル保存（日単位で分割し、30 日で削除） |
 | ログイン時の自動起動 | `SMAppService` |
