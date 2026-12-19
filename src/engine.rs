@@ -81,6 +81,8 @@ pub struct Engine {
     interval: Duration,
     /// 次に発火する、経過時間の時計の値。
     next_due: Duration,
+    /// メニューに出している次回の時刻と、それを求めたときの `next_due`。
+    shown_next: Option<(Duration, DateTime)>,
     sleeping: bool,
     locked: bool,
     /// 現在の音声の、読み込みの結果（設定画面に出す理由のため、設定時に求める）。
@@ -92,6 +94,11 @@ pub struct Engine {
     session: String,
     last_date: Date,
     last_error_detail: Option<String>,
+}
+
+fn seconds_apart(a: DateTime, b: DateTime) -> u64 {
+    let abs = |t: DateTime| t.date.to_days() * 86_400 + i64::from(t.secs_of_day);
+    (abs(a) - abs(b)).unsigned_abs()
 }
 
 fn duration_from_nanos(nanos: u128) -> Duration {
@@ -113,6 +120,7 @@ impl Engine {
             state: State::Stopped,
             interval: Duration::ZERO,
             next_due: Duration::ZERO,
+            shown_next: None,
             sleeping: false,
             locked: false,
             audio_status: None,
@@ -187,9 +195,33 @@ impl Engine {
         if self.state != State::Running {
             return None;
         }
+        match self.shown_next {
+            Some((due, shown)) if due == self.next_due => Some(shown),
+            _ => Some(self.compute_next_fire_time()),
+        }
+    }
+
+    fn compute_next_fire_time(&self) -> DateTime {
         let remaining = self.next_due.saturating_sub(self.deps.clock.now());
         let secs = (remaining.as_millis() + 500) / 1000;
-        Some(self.deps.wall.now().add_secs(secs as u64))
+        self.deps.wall.now().add_secs(secs as u64)
+    }
+
+    /// 現在時刻は秒単位のため、求め直すたびに 1 秒前後に揺れることがある。表示は、
+    /// 発火の予定が変わったときか、1 秒より大きくずれたとき（スリープ、時刻の変更）だけ改める。
+    fn refresh_shown_next(&mut self) {
+        if self.state != State::Running {
+            self.shown_next = None;
+            return;
+        }
+        let fresh = self.compute_next_fire_time();
+        let keep = matches!(
+            self.shown_next,
+            Some((due, shown)) if due == self.next_due && seconds_apart(shown, fresh) <= 1
+        );
+        if !keep {
+            self.shown_next = Some((self.next_due, fresh));
+        }
     }
 
     /// メニューの状態表示（SPEC 2.1）。
@@ -296,6 +328,8 @@ impl Engine {
         self.interval = Duration::from_secs(t);
         self.next_due = self.deps.clock.now() + self.interval;
         self.state = State::Running;
+        self.shown_next = None;
+        self.refresh_shown_next();
         self.warning = None;
         self.last_error_detail = None;
         self.log(Level::Info, "タイマーを開始しました");
@@ -359,6 +393,11 @@ impl Engine {
 
     /// 定期的に呼ぶ。発火の時刻になっていれば、発火する。
     pub fn tick(&mut self) {
+        self.tick_timer();
+        self.refresh_shown_next();
+    }
+
+    fn tick_timer(&mut self) {
         self.purge_log_if_date_changed();
         if self.state != State::Running || self.sleeping {
             return;

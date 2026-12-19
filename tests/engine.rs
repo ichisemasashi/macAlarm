@@ -117,6 +117,31 @@ fn ut_2_01_start_is_selectable_only_under_the_right_conditions() {
     assert!(r.engine.can_start(), "停止中なら選べる");
 }
 
+/// 現在時刻は秒単位なので、残り時間と足すと、1 秒の中で表示が前後に揺れることがある。
+/// 揺れるたびにメニューを書き換えると、待機中の CPU を使う（TEST_SPEC MT-3-09）。
+#[test]
+fn ut_2_03_next_time_in_status_is_steady_between_fires() {
+    let mut r = rig();
+    r.configure(60, "/a.wav");
+    r.engine.start().unwrap();
+    let shown = r.engine.status_text();
+    assert_eq!(shown, "稼働中（次回 09:01:00）");
+    // 壁時計の秒は、経過時間の 0.3 秒、1.3 秒、… の時点で進む。
+    let step = Duration::from_millis(250);
+    let mut elapsed = Duration::ZERO;
+    let mut wall_ticks = 0;
+    for _ in 0..(4 * 55) {
+        r.clock.advance(step);
+        elapsed += step;
+        while elapsed >= Duration::from_millis(300 + 1000 * wall_ticks) {
+            r.wall.advance_secs(1);
+            wall_ticks += 1;
+        }
+        r.engine.tick();
+        assert_eq!(r.engine.status_text(), shown, "経過 {elapsed:?}");
+    }
+}
+
 #[test]
 fn ut_2_02_stop_is_selectable_only_while_running() {
     let mut r = rig();
