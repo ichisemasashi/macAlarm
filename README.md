@@ -18,3 +18,14 @@ sh scripts/setup-hooks.sh
 ```
 
 exFAT などの上で macOS が作る `._*` ファイル（AppleDouble）を、コミットの前に自動で削除し、ステージされていればコミットを止める。`._*` は `.gitignore` にも入れてある。
+
+## ビルドとテスト
+
+```bash
+cargo build --release          # 実行ファイル
+cargo test                     # 通常のテスト
+cargo test --features e2e --test e2e -- --ignored   # 実際のアプリを動かすシステムテスト（要: アクセシビリティ、マイク、BlackHole 2ch）
+scripts/release.sh             # .app の署名、notarization、.dmg の作成と確認（docs/SIGNING.md）
+```
+
+動作環境は、Apple シリコンの macOS 13 以降。結果のまとめは [reports/2026-12-19-最終.md](reports/2026-12-19-最終.md)。
