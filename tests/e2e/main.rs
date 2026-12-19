@@ -136,6 +136,7 @@ fn assert_idle_resources(pid: u32, label: &str) {
     let mut last = first;
     let mut max_cpu = 0.0_f64;
     let mut max_footprint = first.footprint_bytes;
+    let mut footprints = vec![first.footprint_bytes];
     loop {
         std::thread::sleep(Duration::from_secs(10).min(period));
         let Some(now) = usage(pid) else { break };
@@ -148,6 +149,7 @@ fn assert_idle_resources(pid: u32, label: &str) {
         }
         max_cpu = max_cpu.max(now.cpu_percent);
         max_footprint = max_footprint.max(now.footprint_bytes);
+        footprints.push(now.footprint_bytes);
         last = now;
         if begin.elapsed() >= period {
             break;
@@ -156,6 +158,14 @@ fn assert_idle_resources(pid: u32, label: &str) {
     let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
     let elapsed = begin.elapsed().as_secs_f64();
     let average = (last.cpu_time - first.cpu_time).as_secs_f64() / elapsed * 100.0;
+    let series: Vec<String> = footprints
+        .iter()
+        .map(|b| format!("{:.0}", mb(*b)))
+        .collect();
+    println!(
+        "{label}: フットプリント（MB、10 秒ごと）: {}",
+        series.join(" ")
+    );
     println!(
         "{label}: {elapsed:.0} 秒、CPU 最大 {max_cpu}%（平均 {average:.2}%）、メモリ最大 {:.1} MB（起動直後を含む最大 {:.1} MB）",
         mb(max_footprint),
