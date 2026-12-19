@@ -118,8 +118,8 @@ fn mt_3_09_idle_resources_while_stopped() {
     assert_idle_resources(app.pid(), "停止中");
 }
 
-/// CPU 使用率は、測った期間の平均（CPU 時間の増え方 ÷ 経過時間）で判定する。
-/// `ps` の瞬間の値が 1% を超えたときは、参考に表示する。
+/// 10 秒ごとに測った CPU 使用率（`ps` の値）が、どれも 1% 未満であること（TEST_SPEC 7.2 MT-3-09）。
+/// 山が出たときに原因を調べやすいよう、1% 以上の時刻と、期間の平均も表示する。
 fn assert_idle_resources(pid: u32, label: &str) {
     // 起動直後の負荷を避けて、少し待ってから測る。
     std::thread::sleep(Duration::from_secs(5));
@@ -127,6 +127,7 @@ fn assert_idle_resources(pid: u32, label: &str) {
     let begin = Instant::now();
     let first = usage(pid).expect("測れませんでした");
     let mut last = first;
+    let mut max_cpu = 0.0_f64;
     let mut max_rss_kb = first.rss_kb;
     loop {
         std::thread::sleep(Duration::from_secs(10).min(period));
@@ -138,6 +139,7 @@ fn assert_idle_resources(pid: u32, label: &str) {
                 now.cpu_percent
             );
         }
+        max_cpu = max_cpu.max(now.cpu_percent);
         max_rss_kb = max_rss_kb.max(now.rss_kb);
         last = now;
         if begin.elapsed() >= period {
@@ -145,10 +147,12 @@ fn assert_idle_resources(pid: u32, label: &str) {
         }
     }
     let elapsed = begin.elapsed().as_secs_f64();
-    let cpu = (last.cpu_time - first.cpu_time).as_secs_f64() / elapsed * 100.0;
+    let average = (last.cpu_time - first.cpu_time).as_secs_f64() / elapsed * 100.0;
     let rss_mb = max_rss_kb as f64 / 1024.0;
-    println!("{label}: {elapsed:.0} 秒の平均 CPU {cpu:.2}%、メモリ最大 {rss_mb:.1} MB");
-    assert!(cpu < 1.0, "{label} の平均 CPU: {cpu:.2}%");
+    println!(
+        "{label}: {elapsed:.0} 秒、CPU 最大 {max_cpu}%（平均 {average:.2}%）、メモリ最大 {rss_mb:.1} MB"
+    );
+    assert!(max_cpu < 1.0, "{label} の CPU: {max_cpu}%");
     assert!(rss_mb < 100.0, "{label} のメモリ: {rss_mb:.1} MB");
 }
 

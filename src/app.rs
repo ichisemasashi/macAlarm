@@ -46,8 +46,11 @@ const ID_QUIT: &str = "quit";
 
 /// タイマーを確かめる間隔。発火の精度（1 秒以内）に対して十分に短くする。
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
-/// デバイスの一覧と通知の権限を確かめ直す間隔。
+/// 通知の権限を確かめ直す間隔。設定画面を開いている間は、デバイスの一覧もこの間隔で取り直す。
 const SLOW_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// デバイスの増減を CoreAudio の通知で受け取れているときの、念のための取り直しの間隔。
+/// 一覧の取得は CPU を使うため（TEST_SPEC MT-3-09）、通知がない限り頻繁には行わない。
+const DEVICE_SAFETY_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 保存先と時計・通知器の選び方。通常は本番の値で、`e2e` feature のビルドだけ
 /// 環境変数で差し替えられる（TEST_SPEC 4.1）。
@@ -904,6 +907,9 @@ fn spawn_ticker(
         .spawn(move || {
             let mut devices = CpalDevices.list();
             let mut last_slow = Instant::now();
+            let mut last_devices = Instant::now();
+            // 通知を登録できなければ、これまでどおり `SLOW_CHECK_INTERVAL` ごとに取り直す。
+            let watcher = crate::device_watch::DeviceWatcher::start();
             let mut last = initial;
             loop {
                 std::thread::sleep(TICK_INTERVAL);
@@ -934,13 +940,23 @@ fn spawn_ticker(
                         }
                     }
                     e.tick();
-                    if last_slow.elapsed() >= SLOW_CHECK_INTERVAL {
-                        last_slow = Instant::now();
+                    let devices_due = match &watcher {
+                        Some(w) => {
+                            w.take_changed()
+                                || last_devices.elapsed() >= DEVICE_SAFETY_RECHECK_INTERVAL
+                        }
+                        None => last_devices.elapsed() >= SLOW_CHECK_INTERVAL,
+                    };
+                    if devices_due {
+                        last_devices = Instant::now();
                         let now = CpalDevices.list();
                         if now != devices {
                             devices = now;
                             e.on_devices_changed();
                         }
+                    }
+                    if last_slow.elapsed() >= SLOW_CHECK_INTERVAL {
+                        last_slow = Instant::now();
                         e.refresh_notification_status();
                     }
                     Snapshot::of(&e)
