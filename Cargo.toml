@@ -7,7 +7,8 @@ description = "メニューバーに常駐し、一定の間隔で音声を再�
 [dependencies]
 cpal = "0.18.2"
 libc = "0.2.191"
-symphonia = { version = "0.6.1", features = ["wav", "aiff", "isomp4", "mp3", "flac", "aac", "alac", "pcm", "id3v1", "id3v2"] }
+# 対応形式（SPEC 1.2）だけを有効にする。既定の機能には ogg・mkv・vorbis が含まれ、対応外の形式まで読めてしまう。
+symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "wav", "aiff", "isomp4", "mp3", "flac", "aac", "alac", "pcm", "id3v1", "id3v2"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
